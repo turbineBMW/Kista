@@ -32,6 +32,11 @@ const HEADER_HEIGHT: f32 = 46.;
 
 /// Open a window with a tab for each target (a location, and a file in it to select).
 pub fn open(targets: Vec<(Location, Option<PathBuf>)>, cx: &mut App) {
+    open_window(targets, cx);
+}
+
+/// `open`, returning the new window.
+pub fn open_window(targets: Vec<(Location, Option<PathBuf>)>, cx: &mut App) -> Option<AnyWindowHandle> {
     let transparent = cx.global::<Settings>().draws_transparent(crate::power_profile::power_saver(cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1180.), px(760.)), cx))),
@@ -51,7 +56,7 @@ pub fn open(targets: Vec<(Location, Option<PathBuf>)>, cx: &mut App) {
         gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Browser::new(targets, window, cx)))
     else {
         eprintln!("kista: couldn't open a window");
-        return;
+        return None;
     };
     // gpui-kit's root paints the theme background over the whole window; clear it so the
     // sidebar can be see-through (the file view paints its own background).
@@ -60,6 +65,7 @@ pub fn open(targets: Vec<(Location, Option<PathBuf>)>, cx: &mut App) {
             root.style().background = Some(transparent_black().into());
         });
     }
+    Some(window)
 }
 
 struct Tab {
@@ -649,9 +655,18 @@ impl Browser {
             .bg(cx.theme().sidebar.opacity(alpha))
             .border_r_1()
             .border_color(border.opacity(alpha.max(0.4)))
-            .child(h_flex().h(px(HEADER_HEIGHT)).flex_none().px_4().child(
-                drag_area().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Kista")),
-            ))
+            .child(
+                h_flex()
+                    .h(px(HEADER_HEIGHT))
+                    .flex_none()
+                    .pl_4()
+                    .pr_2()
+                    .child(
+                        drag_area()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Kista")),
+                    )
+                    .child(main_menu("sidebar-menu", Anchor::TopLeft, true)),
+            )
             .child(list)
     }
 
@@ -799,47 +814,7 @@ impl Browser {
                         });
                     }),
             )
-            .child(Button::new("menu").small().ghost().icon(icon("menu")).dropdown_menu_with_anchor(
-                Anchor::TopRight,
-                {
-                    let settings = settings.clone();
-                    move |menu, _, cx| {
-                        let undo = crate::jobs::undo_label(cx);
-                        let redo = crate::jobs::redo_label(cx);
-                        menu.item(PopupMenuItem::new("New Window").action(Box::new(NewWindow)))
-                            .item(PopupMenuItem::new("New Tab").action(Box::new(NewTab)))
-                            .separator()
-                            .item(PopupMenuItem::new("New Folder…").action(Box::new(NewFolder)))
-                            .item(PopupMenuItem::new("New Empty File…").action(Box::new(NewFile)))
-                            .item(PopupMenuItem::new("Bookmark This Folder").action(Box::new(Bookmark)))
-                            .item(PopupMenuItem::new("Open in Terminal").action(Box::new(OpenTerminal)))
-                            .separator()
-                            .item(
-                                PopupMenuItem::new(undo.unwrap_or_else(|| "Undo".into()))
-                                    .action(Box::new(Undo))
-                                    .disabled(crate::jobs::undo_label(cx).is_none()),
-                            )
-                            .item(
-                                PopupMenuItem::new(redo.unwrap_or_else(|| "Redo".into()))
-                                    .action(Box::new(Redo))
-                                    .disabled(crate::jobs::redo_label(cx).is_none()),
-                            )
-                            .separator()
-                            .item(
-                                PopupMenuItem::new("Show Hidden Files")
-                                    .checked(settings.show_hidden)
-                                    .action(Box::new(ToggleHidden)),
-                            )
-                            .item(PopupMenuItem::new("Show Sidebar").action(Box::new(ToggleSidebar)))
-                            .item(PopupMenuItem::new("Zoom In").action(Box::new(ZoomIn)))
-                            .item(PopupMenuItem::new("Zoom Out").action(Box::new(ZoomOut)))
-                            .separator()
-                            .item(PopupMenuItem::new("Connect to Server…").action(Box::new(ConnectToServer)))
-                            .item(PopupMenuItem::new("Preferences").action(Box::new(Preferences)))
-                            .item(PopupMenuItem::new("Keyboard Shortcuts").action(Box::new(Shortcuts)))
-                    }
-                },
-            ))
+            .when(!self.show_sidebar, |el| el.child(main_menu("menu", Anchor::TopRight, false)))
     }
 
     fn tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -921,6 +896,48 @@ fn search_input_open(pane: &Entity<Pane>, cx: &App) -> bool {
 }
 
 /// The right-click menu of a sidebar folder; `bookmark` is its URI and name when it is one.
+/// The main menu button: in the sidebar's header, or in the window's header while the
+/// sidebar is hidden.
+fn main_menu(id: &'static str, anchor: Anchor, sidebar_shown: bool) -> impl IntoElement {
+    Button::new(id)
+        .small()
+        .ghost()
+        .icon(Icon::empty().path("icons/menu.svg"))
+        .tooltip("Main menu")
+        .dropdown_menu_with_anchor(anchor, move |menu, _, cx| {
+            let show_hidden = cx.global::<Settings>().show_hidden;
+            let undo = crate::jobs::undo_label(cx);
+            let redo = crate::jobs::redo_label(cx);
+            menu.item(PopupMenuItem::new("New Window").action(Box::new(NewWindow)))
+                .item(PopupMenuItem::new("New Tab").action(Box::new(NewTab)))
+                .separator()
+                .item(PopupMenuItem::new("New Folder…").action(Box::new(NewFolder)))
+                .item(PopupMenuItem::new("New Empty File…").action(Box::new(NewFile)))
+                .item(PopupMenuItem::new("Bookmark This Folder").action(Box::new(Bookmark)))
+                .item(PopupMenuItem::new("Open in Terminal").action(Box::new(OpenTerminal)))
+                .separator()
+                .item(
+                    PopupMenuItem::new(undo.unwrap_or_else(|| "Undo".into()))
+                        .action(Box::new(Undo))
+                        .disabled(crate::jobs::undo_label(cx).is_none()),
+                )
+                .item(
+                    PopupMenuItem::new(redo.unwrap_or_else(|| "Redo".into()))
+                        .action(Box::new(Redo))
+                        .disabled(crate::jobs::redo_label(cx).is_none()),
+                )
+                .separator()
+                .item(PopupMenuItem::new("Show Hidden Files").checked(show_hidden).action(Box::new(ToggleHidden)))
+                .item(PopupMenuItem::new("Show Sidebar").checked(sidebar_shown).action(Box::new(ToggleSidebar)))
+                .item(PopupMenuItem::new("Zoom In").action(Box::new(ZoomIn)))
+                .item(PopupMenuItem::new("Zoom Out").action(Box::new(ZoomOut)))
+                .separator()
+                .item(PopupMenuItem::new("Connect to Server…").action(Box::new(ConnectToServer)))
+                .item(PopupMenuItem::new("Preferences").action(Box::new(Preferences)))
+                .item(PopupMenuItem::new("Keyboard Shortcuts").action(Box::new(Shortcuts)))
+        })
+}
+
 fn sidebar_menu(
     el: Stateful<Div>,
     path: PathBuf,

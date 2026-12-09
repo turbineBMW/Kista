@@ -183,7 +183,72 @@ fn percent_decode(s: &str) -> String {
 
 /// Move `path` to the trash (GIO picks the home trash or the drive's own).
 pub fn trash(path: &Path) -> Result<(), String> {
-    gio::File::for_path(path).trash(gio::Cancellable::NONE).map_err(|e| e.message().to_string())
+    gio::File::for_path(path).trash(gio::Cancellable::NONE).map_err(|e| {
+        // GIO won't trash a folder holding things you couldn't delete later (it would leave
+        // the trash impossible to empty), and names only one deep file. Say whose they are.
+        match path.is_dir().then(|| foreign_items(path, unsafe_uid())).flatten() {
+            Some(found) => found.describe(),
+            None => e.message().to_string(),
+        }
+    })
+}
+
+/// Items inside a folder that belong to another user.
+#[derive(Debug, PartialEq)]
+struct Foreign {
+    count: usize,
+    /// The topmost ones, relative to the folder (their contents are counted, not listed).
+    roots: Vec<PathBuf>,
+    owner: u32,
+}
+
+impl Foreign {
+    fn describe(&self) -> String {
+        let owner = crate::util::user_name(self.owner);
+        let items = if self.count == 1 { "1 item".to_string() } else { format!("{} items", self.count) };
+        let verb = if self.count == 1 { "belongs" } else { "belong" };
+        let pronoun = if self.count == 1 { "it" } else { "them" };
+        let mut places: Vec<String> = self.roots.iter().take(2).map(|p| p.display().to_string()).collect();
+        if self.roots.len() > 2 {
+            places.push(format!("{} more places", self.roots.len() - 2));
+        }
+        let places = match places.as_slice() {
+            [one] => one.clone(),
+            [first @ .., last] => format!("{} and {last}", first.join(", ")),
+            [] => String::new(),
+        };
+        format!("{items} inside {verb} to {owner}, so you couldn't empty {pronoun} from the trash: {places}")
+    }
+}
+
+/// Walk `dir` (not following links) for items not owned by `me`.
+fn foreign_items(dir: &Path, me: u32) -> Option<Foreign> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found = Foreign { count: 0, roots: Vec::new(), owner: 0 };
+    // (path, whether an ancestor below `dir` is already foreign)
+    let mut stack = vec![(dir.to_path_buf(), false)];
+    while let Some((folder, inside_foreign)) = stack.pop() {
+        let Ok(read) = fs::read_dir(&folder) else { continue };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            let foreign = meta.uid() != me;
+            if foreign {
+                if found.count == 0 {
+                    found.owner = meta.uid();
+                }
+                found.count += 1;
+                if !inside_foreign {
+                    found.roots.push(path.strip_prefix(dir).unwrap_or(&path).to_path_buf());
+                }
+            }
+            if meta.is_dir() {
+                stack.push((path, inside_foreign || foreign));
+            }
+        }
+    }
+    found.roots.sort();
+    (found.count > 0).then_some(found)
 }
 
 /// Find the trashed item that came from `original`, newest first (for undoing a trash).
@@ -259,6 +324,33 @@ mod tests {
         let (relative, _) =
             parse_info("Path=docs/a.txt\n", Path::new("/mnt/usb/.Trash-1000"), Some(Path::new("/mnt/usb"))).unwrap();
         assert_eq!(relative, PathBuf::from("/mnt/usb/docs/a.txt"));
+    }
+
+    #[test]
+    fn foreign_items_found_and_described() {
+        let dir = std::env::temp_dir().join(format!("kista-foreign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache/0.17")).unwrap();
+        fs::write(dir.join("cache/0.17/a"), "").unwrap();
+        fs::write(dir.join("top"), "").unwrap();
+        // Everything here is ours.
+        assert_eq!(foreign_items(&dir, unsafe_uid()), None);
+        // Pretend to be someone else: only the topmost items are named, everything is counted.
+        let found = foreign_items(&dir, unsafe_uid().wrapping_add(1)).unwrap();
+        assert_eq!(found.count, 4);
+        assert_eq!(found.roots, vec![PathBuf::from("cache"), PathBuf::from("top")]);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let one = Foreign { count: 1, roots: vec!["b/.ruff_cache".into()], owner: 0 };
+        assert_eq!(
+            one.describe(),
+            "1 item inside belongs to root, so you couldn't empty it from the trash: b/.ruff_cache"
+        );
+        let many = Foreign { count: 9, roots: vec!["a".into(), "b".into(), "c".into(), "d".into()], owner: 0 };
+        assert_eq!(
+            many.describe(),
+            "9 items inside belong to root, so you couldn't empty them from the trash: a, b and 2 more places"
+        );
     }
 
     #[test]
