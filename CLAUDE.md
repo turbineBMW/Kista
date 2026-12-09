@@ -1,0 +1,35 @@
+# Kista
+
+## Before every commit
+
+CI runs these three in order and stops at the first failure, so run all of them
+before committing and fix anything they report:
+
+```bash
+cargo fmt
+```
+
+```bash
+cargo clippy --all-targets -- -D warnings
+```
+
+```bash
+cargo test
+```
+
+`rustfmt.toml` sets `max_width = 120` and `use_small_heuristics = "Max"`, so
+rustfmt often joins builder chains onto one line. Don't hand-format them; let
+`cargo fmt` decide, or `cargo fmt --check` fails in CI.
+
+## Layout
+
+- `src/window.rs` — a window: sidebar, header, tabs, window-wide actions.
+- `src/pane.rs` — one tab's file view (list and grid), selection, context menu.
+- `src/pathbar.rs` — breadcrumbs and the typed-location opener (ported from TJ's).
+- `src/dialogs.rs` — every dialog. `src/ops.rs` + `src/jobs.rs` — file operations and undo.
+- `src/icons.rs` — Kista's own icons, SVG built from the theme palette (`omarchy.rs`).
+- `src/devices.rs` — GIO on its own thread (volumes, mounts, passwords).
+
+The UI font is never monospace. Test the window on a hidden workspace with
+`hyprctl dispatch "hl.exec_cmd('target/debug/kista', { workspace = '9 silent', float = true, size = '1180 760' })"`
+and `grim -T <stableId>`; hidden windows redraw slowly, so wait a few seconds between captures.

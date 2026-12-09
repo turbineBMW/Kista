@@ -1,0 +1,35 @@
+[package]
+name = "kista"
+version = "0.1.0"
+edition = "2024"
+description = "A file manager for the Omarchy desktop: one sidebar, one file view, the theme's own colours."
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.105"
+# Already built for gpui (same features); Kista uses it for dates in the file list.
+chrono = "0.4"
+# The GIO side of GLib: content types, the apps that open them, the trash, drives and
+# mounts, and GVfs network locations (smb, sftp, phones), as Nautilus uses them.
+gio = "0.22"
+glib = { version = "0.22", features = ["v2_76"] }
+gpui-kit = { version = "0.11.0" }
+# Already built for gpui (same features); Kista makes image thumbnails with it.
+image = "0.25"
+# Thumbnail cache file names (freedesktop thumbnail spec).
+md-5 = "0.10"
+# Already built for gpui; Kista watches the open folder and the theme with it.
+notify = "8"
+# Reads and writes the thumbnail cache's Thumb::URI / Thumb::MTime text chunks.
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smol = "2"
+toml = "0.9"
+wl-clipboard-rs = "0.9.5"
+# Already built for gpui; Kista reads the power profile from the system bus with it.
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+
+[dev-dependencies]
+gpui-kit = { version = "0.11.0", features = ["test-support"] }
+resvg = "0.46"

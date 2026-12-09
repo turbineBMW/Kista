@@ -1,0 +1,18 @@
+[Desktop Entry]
+Name=Kista
+GenericName=Files
+Comment=Browse and manage your files
+Exec=kista %U
+Icon=dev.turbinebmw.Kista
+Terminal=false
+Type=Application
+Categories=GTK;Utility;Core;FileManager;System;
+Keywords=folder;manager;explore;disk;filesystem;nautilus;files;
+MimeType=inode/directory;application/x-gnome-saved-search;
+StartupNotify=true
+StartupWMClass=dev.turbinebmw.Kista
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=kista
