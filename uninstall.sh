@@ -30,6 +30,11 @@ if [ "$(xdg-mime query default inode/directory 2>/dev/null)" = "$APP_ID.desktop"
   fi
 fi
 
+# The D-Bus activation file install.sh --default wrote; one that starts another app stays.
+fm1="$SHARE/dbus-1/services/org.freedesktop.FileManager1.service"
+if [ -f "$fm1" ] && grep -q "^Exec=$BIN " "$fm1"; then
+  rm -f "$fm1"
+fi
 rm -f "$BIN"
 rm -f "$SHARE/applications/$APP_ID.desktop"
 for n in 16 32 48 64 128 256 512; do
