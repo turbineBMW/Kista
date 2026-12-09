@@ -30,6 +30,6 @@ rustfmt often joins builder chains onto one line. Don't hand-format them; let
 - `src/icons.rs` — Kista's own icons, SVG built from the theme palette (`omarchy.rs`).
 - `src/devices.rs` — GIO on its own thread (volumes, mounts, passwords).
 
-The UI font is never monospace. Test the window on a hidden workspace with
-`hyprctl dispatch "hl.exec_cmd('target/debug/kista', { workspace = '9 silent', float = true, size = '1180 760' })"`
+The UI font is never monospace. Test the window on a hidden workspace, from the repo root, with
+`hyprctl dispatch "hl.dsp.exec_cmd('$PWD/target/debug/kista', { workspace = '9 silent', float = true, size = '1180 760' })"`
 and `grim -T <stableId>`; hidden windows redraw slowly, so wait a few seconds between captures.
