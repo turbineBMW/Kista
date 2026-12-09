@@ -32,6 +32,18 @@ pub fn display_path(path: &Path) -> String {
     }
 }
 
+/// The login name for `uid`, or the number when `/etc/passwd` doesn't list it.
+pub fn user_name(uid: u32) -> String {
+    std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find(|l| l.split(':').nth(2) == Some(&uid.to_string()))
+                .and_then(|l| l.split(':').next().map(String::from))
+        })
+        .unwrap_or_else(|| uid.to_string())
+}
+
 /// `XDG_CONFIG_HOME/kista`.
 pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
