@@ -23,7 +23,9 @@ use crate::listing::Entry;
 use crate::ops::{Resolution, Undo};
 use crate::pane::Pane;
 use crate::settings::{ClickMode, Settings, ViewMode};
-use crate::util::{display_path, format_count, format_date_full, format_size, name_problem, split_extension};
+use crate::util::{
+    display_path, format_count, format_date_full, format_size, name_problem, split_extension, user_name,
+};
 
 fn notice(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     window.push_notification(gpui_kit::component::notification::Notification::new().message(text), cx);
@@ -748,17 +750,6 @@ fn perm_text(mode: u32, shift: u32, dir: bool) -> &'static str {
         (false, false, true, _) => "Write-only",
         (false, false, false, _) => "None",
     }
-}
-
-fn user_name(uid: u32) -> String {
-    std::fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find(|l| l.split(':').nth(2) == Some(&uid.to_string()))
-                .and_then(|l| l.split(':').next().map(String::from))
-        })
-        .unwrap_or_else(|| uid.to_string())
 }
 
 fn group_name(gid: u32) -> String {
