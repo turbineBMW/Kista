@@ -11,7 +11,8 @@ see-through, going opaque in power-saver.
 ./install.sh
 ```
 
-`./install.sh --default` also makes Kista open folders. `./uninstall.sh` removes it
+`./install.sh --default` also makes Kista open folders and answer other apps' "Show in folder"
+(`org.freedesktop.FileManager1`). `./uninstall.sh` removes it
 (`--purge` also removes settings and stars).
 
 ## What it does
@@ -36,6 +37,8 @@ see-through, going opaque in power-saver.
   - A dialog for name conflicts: replace, merge, keep both or skip, optionally for the rest.
 - **Search:** type in the view, or Ctrl+F. Search covers the current folder, and inside its
   folders too when you turn that on.
+- **One Kista:** a second `kista` hands its folders to the running one, which opens them in a new
+  window.
 - **Opening:** default apps, Open With (with "always use this"), Open in Terminal (Omarchy's
   terminal), Set as Background, and Add to the theme's backgrounds.
 - **Properties:** size counted in the background, dates, owner and permissions, the
