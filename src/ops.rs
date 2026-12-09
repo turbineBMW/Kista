@@ -463,13 +463,21 @@ impl Runner {
             });
             match crate::trash::trash(path) {
                 Ok(()) => trashed.push(path.clone()),
-                Err(e) => failed.push(format!("“{}”: {e}", file_name(path))),
+                Err(e) => failed.push((file_name(path), e)),
             }
             self.with(|s| s.done_items += 1);
         }
         let _ = crate::places::set_starred(&trashed, false);
         self.with(|s| s.undo = (!trashed.is_empty()).then_some(Undo::Trashed { originals: trashed }));
-        if failed.is_empty() { Ok(()) } else { Err(format!("Couldn't move to the trash: {}", failed.join("; "))) }
+        match (paths, failed.as_slice()) {
+            (_, []) => Ok(()),
+            // The job's title already names the one item: "Moving “x” to the trash: <why>".
+            ([_], [(_, why)]) => Err(why.clone()),
+            _ => Err(format!(
+                "Couldn't move to the trash: {}",
+                failed.iter().map(|(name, why)| format!("“{name}”: {why}")).collect::<Vec<_>>().join("; ")
+            )),
+        }
     }
 
     fn delete(&mut self, paths: &[PathBuf]) -> Result<(), String> {

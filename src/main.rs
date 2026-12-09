@@ -1,7 +1,8 @@
 //! Kista: a file manager for the Omarchy desktop.
 //!
 //! `kista [--select] [PATH|URI]...` opens a window with a tab for each folder given. A file
-//! (or any path with `--select`) opens its folder with it selected.
+//! (or any path with `--select`) opens its folder with it selected. When Kista is already
+//! running, the new launch hands its folders to that one and exits (see `service`).
 
 mod actions;
 mod apps;
@@ -20,6 +21,7 @@ mod places;
 mod power_profile;
 mod recent_servers;
 mod search;
+mod service;
 mod settings;
 mod thumbs;
 mod trash;
@@ -33,9 +35,16 @@ use places::Location;
 /// What to open, from the command line.
 fn targets(args: &[String]) -> Vec<(Location, Option<PathBuf>)> {
     let select_all = args.iter().any(|a| a == "--select" || a == "-s");
+    let args: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
+    resolve(&args, select_all)
+}
+
+/// The folder each path or URI opens, and the item to select there: a file, or anything when
+/// `select_all`, opens its parent with it selected. Relative paths are taken from the current
+/// folder.
+pub fn resolve(args: &[String], select_all: bool) -> Vec<(Location, Option<PathBuf>)> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| util::home_dir());
     args.iter()
-        .filter(|a| !a.starts_with('-'))
         .filter_map(|arg| {
             let path = if arg.contains("://") {
                 match arg.as_str() {
@@ -63,7 +72,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: kista [--select] [PATH|URI]...\n\nOpens a Kista window with a tab for each folder. A file, or any path\nwith --select, opens its folder with it selected."
+            "Usage: kista [--select] [PATH|URI]...\n\nOpens a Kista window with a tab for each folder. A file, or any path\nwith --select, opens its folder with it selected.\n\n  --service   start without a window, to answer org.freedesktop.FileManager1"
         );
         return;
     }
@@ -72,6 +81,13 @@ fn main() {
         return;
     }
     let targets = targets(&args);
+    // D-Bus activation starts Kista for a call that is on its way; the call opens the window.
+    let service = args.iter().any(|a| a == "--service" || a == "--gapplication-service");
+    let (bus, requests) = match service::start(&targets, service) {
+        service::Start::Handed => return,
+        service::Start::Primary { bus, requests } => (Some(bus), Some(requests)),
+        service::Start::Alone => (None, None),
+    };
     // The icon SVGs (the Lucide set) must be registered, or icons render blank.
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
@@ -95,9 +111,50 @@ fn main() {
             }
         })
         .detach();
-        window::open(targets, cx);
+        if let Some(requests) = requests {
+            cx.spawn(async move |cx| {
+                // Holding the bus here keeps Kista's names for as long as the app runs.
+                let _bus = bus;
+                while let Ok(request) = requests.recv().await {
+                    cx.update(|cx| serve(request, cx));
+                }
+            })
+            .detach();
+        }
+        if service {
+            // Started for a call that never came: don't linger without a window.
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
+                cx.update(|cx| {
+                    if cx.windows().is_empty() {
+                        cx.quit();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            window::open(targets, cx);
+        }
         cx.activate(true);
     });
+}
+
+/// Answer a request from another launch or from the desktop with a new window.
+fn serve(request: service::Request, cx: &mut gpui_kit::App) {
+    match request {
+        service::Request::Open(targets) => window::open(targets, cx),
+        service::Request::Properties(targets) => {
+            let entries: Vec<_> = targets.iter().filter_map(|(_, item)| listing::entry(item.as_ref()?)).collect();
+            if let Some(handle) = window::open_window(targets, cx) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if !entries.is_empty() {
+                        dialogs::properties(entries, window, cx);
+                    }
+                });
+            }
+        }
+    }
+    cx.activate(true);
 }
 
 #[cfg(test)]

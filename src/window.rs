@@ -32,6 +32,11 @@ const HEADER_HEIGHT: f32 = 46.;
 
 /// Open a window with a tab for each target (a location, and a file in it to select).
 pub fn open(targets: Vec<(Location, Option<PathBuf>)>, cx: &mut App) {
+    open_window(targets, cx);
+}
+
+/// `open`, returning the new window.
+pub fn open_window(targets: Vec<(Location, Option<PathBuf>)>, cx: &mut App) -> Option<AnyWindowHandle> {
     let transparent = cx.global::<Settings>().draws_transparent(crate::power_profile::power_saver(cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1180.), px(760.)), cx))),
@@ -51,7 +56,7 @@ pub fn open(targets: Vec<(Location, Option<PathBuf>)>, cx: &mut App) {
         gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Browser::new(targets, window, cx)))
     else {
         eprintln!("kista: couldn't open a window");
-        return;
+        return None;
     };
     // gpui-kit's root paints the theme background over the whole window; clear it so the
     // sidebar can be see-through (the file view paints its own background).
@@ -60,6 +65,7 @@ pub fn open(targets: Vec<(Location, Option<PathBuf>)>, cx: &mut App) {
             root.style().background = Some(transparent_black().into());
         });
     }
+    Some(window)
 }
 
 struct Tab {
