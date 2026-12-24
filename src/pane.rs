@@ -79,6 +79,16 @@ pub struct SearchUi {
     pub recursive: bool,
 }
 
+/// A rubber band: where it started (content space), where the mouse is now (window space), and
+/// what was selected before it, which it adds to.
+struct Band {
+    start: (f32, f32),
+    pointer: Point<Pixels>,
+    base: HashSet<PathBuf>,
+    /// The mouse has moved far enough to be a band rather than a click.
+    moved: bool,
+}
+
 pub struct Pane {
     pub location: Location,
     back: Vec<Location>,
@@ -107,6 +117,11 @@ pub struct Pane {
     type_ahead: (String, Instant),
     /// A row took the last mouse press (so the background doesn't clear the selection).
     row_pressed: bool,
+    /// The last left press was on a row or tile, so its release may act on it.
+    press_on_row: bool,
+    /// A rubber band being dragged from the view's background.
+    band: Option<Band>,
+    _autoscroll: Option<Task<()>>,
     /// The folder is on a network share or a phone: no counting or thumbnails.
     remote: bool,
     starred: Rc<HashSet<PathBuf>>,
@@ -168,6 +183,9 @@ impl Pane {
             select_after_load: Vec::new(),
             type_ahead: (String::new(), Instant::now()),
             row_pressed: false,
+            press_on_row: false,
+            band: None,
+            _autoscroll: None,
             remote: false,
             starred: Rc::new(crate::places::starred().into_iter().collect()),
             view_mode: ViewMode::List,
@@ -1084,6 +1102,7 @@ pub fn is_image(e: &Entry) -> bool {
 impl Pane {
     fn press(&mut self, pos: usize, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.row_pressed = true;
+        self.press_on_row = true;
         window.focus(&self.focus, cx);
         let Some(path) = self.entry_at(pos).map(|e| e.path.clone()) else { return };
         let m = event.modifiers;
@@ -1112,7 +1131,8 @@ impl Pane {
 
     fn release(&mut self, pos: usize, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = event.modifiers;
-        if m.control || m.shift {
+        // A rubber band (or anything else that started off the rows) ends here: not a click.
+        if m.control || m.shift || !std::mem::take(&mut self.press_on_row) || self.band.is_some() {
             return;
         }
         let Some(path) = self.entry_at(pos).map(|e| e.path.clone()) else { return };
@@ -1135,14 +1155,195 @@ impl Pane {
         }
     }
 
-    fn press_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// A press on the view outside any row or tile. A left press (`at` is where) also starts a
+    /// rubber band; with Ctrl or Shift the band adds to the selection instead of replacing it.
+    fn press_background(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.row_pressed) {
             return;
         }
+        self.press_on_row = false;
         window.focus(&self.focus, cx);
-        if !window.modifiers().control && !self.selected.is_empty() {
+        let m = window.modifiers();
+        let keep = m.control || m.shift;
+        if let Some(at) = at
+            && !self.shown.is_empty()
+        {
+            self.band = Some(Band {
+                start: self.content_point(at),
+                pointer: at,
+                base: if keep { self.selected.clone() } else { HashSet::new() },
+                moved: false,
+            });
+            self.autoscroll(cx);
+        }
+        if !keep && !self.selected.is_empty() {
             self.clear_selection(cx);
         }
+    }
+
+    // ---------- rubber band ----------
+
+    /// A window position in the view's content space (unscrolled, 0,0 at the first row).
+    fn content_point(&self, at: Point<Pixels>) -> (f32, f32) {
+        let scroll = self.scroll.0.borrow();
+        let (bounds, offset) = (scroll.base_handle.bounds(), scroll.base_handle.offset());
+        (f32::from(at.x - bounds.origin.x - offset.x), f32::from(at.y - bounds.origin.y - offset.y))
+    }
+
+    fn band_layout(&self) -> crate::band::Layout {
+        if self.is_grid_now() {
+            let (w, h) = Self::tile_size(self.grid_icon);
+            crate::band::Layout::Grid { cols: self.columns(), w, h }
+        } else {
+            crate::band::Layout::List { row: (self.list_icon + 12.).max(32.), width: self.size.get().0 }
+        }
+    }
+
+    fn drag_band(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(band) = &mut self.band else { return };
+        band.pointer = at;
+        self.update_band(cx);
+    }
+
+    /// Selects what's under the band (plus what was selected before, with Ctrl or Shift).
+    fn update_band(&mut self, cx: &mut Context<Self>) {
+        let layout = self.band_layout();
+        let end = self.band.as_ref().map(|b| self.content_point(b.pointer));
+        let (Some(band), Some(end)) = (&mut self.band, end) else { return };
+        if !band.moved {
+            // A click that wobbles a little isn't a band.
+            if (end.0 - band.start.0).abs() < 4. && (end.1 - band.start.1).abs() < 4. {
+                return;
+            }
+            band.moved = true;
+        }
+        let mut selected = band.base.clone();
+        for pos in crate::band::hits(layout, self.shown.len(), band.start, end) {
+            selected.insert(self.entries[self.shown[pos]].path.clone());
+        }
+        if selected != self.selected {
+            self.selected = selected;
+            cx.emit(PaneEvent::Changed);
+        }
+        cx.notify();
+    }
+
+    fn end_band(&mut self, cx: &mut Context<Self>) {
+        let Some(band) = self.band.take() else { return };
+        self._autoscroll = None;
+        if band.moved {
+            // The keyboard carries on from the first item the band took.
+            let first = self.shown.iter().position(|&ix| {
+                let path = &self.entries[ix].path;
+                self.selected.contains(path) && !band.base.contains(path)
+            });
+            if first.is_some() {
+                self.cursor = first;
+                self.anchor = first;
+            }
+        }
+        cx.notify();
+    }
+
+    /// While the band is held above or below the view, scroll towards it (faster the further out
+    /// it is), and follow the wheel too.
+    fn autoscroll(&mut self, cx: &mut Context<Self>) {
+        let mut last = None;
+        self._autoscroll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let alive = this.update(cx, |this, cx| {
+                    let Some(band) = &this.band else { return false };
+                    if !band.moved {
+                        return true;
+                    }
+                    let handle = this.scroll.0.borrow().base_handle.clone();
+                    let bounds = handle.bounds();
+                    let y = band.pointer.y;
+                    let out = if y < bounds.top() {
+                        f32::from(y - bounds.top())
+                    } else if y > bounds.bottom() {
+                        f32::from(y - bounds.bottom())
+                    } else {
+                        0.
+                    };
+                    let mut offset = handle.offset();
+                    if out != 0. {
+                        let rows = if this.is_grid_now() {
+                            this.shown.len().div_ceil(this.columns()) as f32 * (Self::tile_size(this.grid_icon).1 + 8.)
+                        } else {
+                            this.shown.len() as f32 * (this.list_icon + 12.).max(32.)
+                        };
+                        let lowest = (f32::from(bounds.size.height) - rows).min(0.);
+                        let y = (f32::from(offset.y) - (out / 3.).clamp(-40., 40.)).clamp(lowest, 0.);
+                        offset.y = px(y);
+                        handle.set_offset(offset);
+                    }
+                    if last != Some(offset) {
+                        last = Some(offset);
+                        this.update_band(cx);
+                    }
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// The band's rectangle in the view, and the mouse listeners that drag and end it (they're
+    /// window-wide, so the band follows the mouse out of the view).
+    fn render_band(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let band = self.band.as_ref()?;
+        let weak = cx.entity().downgrade();
+        let listeners = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let w = weak.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ = w.update(cx, |this, cx| match ev.pressed_button {
+                            Some(MouseButton::Left) => this.drag_band(ev.position, cx),
+                            _ => this.end_band(cx),
+                        });
+                    }
+                });
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = weak.update(cx, |this, cx| this.end_band(cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full();
+        let mut el = div().absolute().size_full().child(listeners);
+        if band.moved {
+            // Back from content space to the view's, clipped to the view.
+            let offset = self.scroll.0.borrow().base_handle.offset();
+            let (ox, oy) = (f32::from(offset.x), f32::from(offset.y));
+            let end = self.content_point(band.pointer);
+            let (w, h) = self.size.get();
+            let x0 = (band.start.0.min(end.0) + ox).clamp(0., w);
+            let x1 = (band.start.0.max(end.0) + ox).clamp(0., w);
+            let y0 = (band.start.1.min(end.1) + oy).clamp(0., h);
+            let y1 = (band.start.1.max(end.1) + oy).clamp(0., h);
+            let accent = cx.theme().primary;
+            el = el.child(
+                div()
+                    .absolute()
+                    .left(px(x0))
+                    .top(px(y0))
+                    .w(px(x1 - x0))
+                    .h(px(y1 - y0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(accent.opacity(0.8))
+                    .bg(accent.opacity(0.15)),
+            );
+        }
+        Some(el.into_any_element())
     }
 
     fn sort_by(key: SortKey, cx: &mut App) {
@@ -1721,6 +1922,7 @@ impl Render for Pane {
             (!grid && count > 0).then(|| self.render_header(&settings, location_column, trash, muted, border, cx));
         let banner = self.render_banner(muted, border, cx);
         let status = self.render_status(cx);
+        let band = self.render_band(cx);
         let dir = self.dir();
         let (dir1, dir2) = (dir.clone(), dir.clone());
         let weak = cx.entity().downgrade();
@@ -1735,8 +1937,11 @@ impl Render for Pane {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.press_background(w, cx)))
-                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, w, cx| this.press_background(w, cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, w, cx| this.press_background(Some(ev.position), w, cx)),
+                    )
+                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, w, cx| this.press_background(None, w, cx)))
                     .when(dir.is_some(), |el| {
                         el.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop.opacity(0.4)))
                             .on_drop(cx.listener(move |this, drag: &DraggedFiles, w, cx| {
@@ -1766,6 +1971,7 @@ impl Render for Pane {
                         .absolute()
                         .size_full(),
                     )
+                    .children(band)
                     .children(status)
                     .context_menu(move |menu, window, cx| file_menu(weak.clone(), menu, window, cx)),
             )

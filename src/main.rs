@@ -6,6 +6,7 @@
 
 mod actions;
 mod apps;
+mod band;
 mod clipboard;
 mod devices;
 mod dialogs;
