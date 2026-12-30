@@ -3,15 +3,18 @@
 #   ./install.sh             -> install Kista
 #   ./install.sh --default   -> and make it the default file manager (folders open in Kista,
 #                               and apps' "Show in folder" goes to Kista)
+#   ./install.sh --dialogs   -> and show other apps' open and save dialogs with it
 set -euo pipefail
 cd "$(dirname "$0")"
 APP_ID=dev.turbinebmw.Kista
 
 make_default=false
+dialogs=false
 for arg in "$@"; do
   case $arg in
     --default) make_default=true ;;
-    -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --dialogs) dialogs=true ;;
+    -h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -55,6 +58,9 @@ if $make_default; then
   printf '[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=%s --service\n' "$HOME/.local/bin/kista" \
     > ~/.local/share/dbus-1/services/org.freedesktop.FileManager1.service
   echo "Kista now opens folders and answers \"Show in folder\"."
+fi
+if $dialogs; then
+  ./data/dialogs.sh on
 fi
 echo "installed: ~/.local/bin/kista"
 # Thumbnails beyond pictures come from the system's thumbnailers, which are optional.

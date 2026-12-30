@@ -3,14 +3,17 @@
 //! `kista [--select] [PATH|URI]...` opens a window with a tab for each folder given. A file
 //! (or any path with `--select`) opens its folder with it selected. When Kista is already
 //! running, the new launch hands its folders to that one and exits (see `service`).
+//! `kista --portal` shows other apps' file dialogs instead (see `portal`).
 
 mod actions;
 mod apps;
 mod band;
+mod chooser;
 mod clipboard;
 mod devices;
 mod dialogs;
 mod fonts;
+mod foreign;
 mod icons;
 mod jobs;
 mod listing;
@@ -19,6 +22,7 @@ mod ops;
 mod pane;
 mod pathbar;
 mod places;
+mod portal;
 mod power_profile;
 mod quicklook;
 mod recent_servers;
@@ -75,13 +79,16 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: kista [--select] [PATH|URI]...\n\nOpens a Kista window with a tab for each folder. A file, or any path\nwith --select, opens its folder with it selected.\n\n  --service   start without a window, to answer org.freedesktop.FileManager1"
+            "Usage: kista [--select] [PATH|URI]...\n\nOpens a Kista window with a tab for each folder. A file, or any path\nwith --select, opens its folder with it selected.\n\n  --service   start without a window, to answer org.freedesktop.FileManager1\n  --portal    show other apps' open and save dialogs, for xdg-desktop-portal"
         );
         return;
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("kista {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if args.iter().any(|a| a == "--portal") {
+        return portal_main();
     }
     let targets = targets(&args);
     // D-Bus activation starts Kista for a call that is on its way; the call opens the window.
@@ -91,22 +98,7 @@ fn main() {
         service::Start::Primary { bus, requests } => (Some(bus), Some(requests)),
         service::Start::Alone => (None, None),
     };
-    // The icon SVGs (the Lucide set) must be registered, or icons render blank.
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
-        gpui_kit::init(cx);
-        cx.set_app_identity("dev.turbinebmw.Kista", "Kista");
-        actions::init(cx);
-        let settings = settings::Settings::load();
-        let follow = settings.follow_omarchy_theme;
-        fonts::init(cx);
-        cx.set_global(settings);
-        omarchy::apply(cx, follow);
-        omarchy::watch(cx);
-        // Draw the sidebar opaque while the system is in power-saver.
-        power_profile::watch(cx);
-        thumbs::init(cx);
-        jobs::init(cx);
-        devices::init(cx);
+    run(move |cx| {
         // gpui keeps running after its last window closes; Kista quits with it.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -139,6 +131,70 @@ fn main() {
             window::open(targets, cx);
         }
         cx.activate(true);
+    });
+}
+
+/// Start gpui and set up what every Kista window needs, then run `start`.
+fn run(start: impl FnOnce(&mut gpui_kit::App) + 'static) {
+    // The icon SVGs (the Lucide set) must be registered, or icons render blank.
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        cx.set_app_identity("dev.turbinebmw.Kista", "Kista");
+        actions::init(cx);
+        let settings = settings::Settings::load();
+        let follow = settings.follow_omarchy_theme;
+        fonts::init(cx);
+        cx.set_global(settings);
+        omarchy::apply(cx, follow);
+        omarchy::watch(cx);
+        // Draw the sidebar opaque while the system is in power-saver.
+        power_profile::watch(cx);
+        thumbs::init(cx);
+        jobs::init(cx);
+        devices::init(cx);
+        start(cx);
+    });
+}
+
+/// How long the portal waits for the next dialog. Apps often ask for several in a row, and
+/// starting takes a moment.
+const PORTAL_LINGER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `kista --portal`: show the file dialogs other apps ask for, and exit once they stop asking.
+fn portal_main() {
+    let (bus, requests) = match portal::start() {
+        Ok(Some(started)) => started,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("kista: portal: {err}");
+            std::process::exit(1);
+        }
+    };
+    run(move |cx| {
+        cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+        cx.spawn(async move |cx| {
+            // Holding the bus here keeps the portal's name for as long as it serves.
+            let _bus = bus;
+            loop {
+                let next = smol::future::or(async { Some(requests.recv().await) }, async {
+                    cx.background_executor().timer(PORTAL_LINGER).await;
+                    None
+                });
+                match next.await {
+                    Some(Ok(request)) => cx.update(|cx| {
+                        // Kista itself may have changed them since the last dialog.
+                        if cx.windows().is_empty() {
+                            cx.set_global(settings::Settings::load());
+                        }
+                        window::open_chooser(request, cx);
+                    }),
+                    None if !cx.update(|cx| cx.windows().is_empty()) => {}
+                    Some(Err(_)) | None => break,
+                }
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
     });
 }
 

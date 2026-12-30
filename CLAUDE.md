@@ -28,6 +28,9 @@ rustfmt often joins builder chains onto one line. Don't hand-format them; let
 - `src/pathbar.rs` — breadcrumbs and the typed-location opener (ported from TJ's).
 - `src/dialogs.rs` — every dialog. `src/ops.rs` + `src/jobs.rs` — file operations and undo.
 - `src/icons.rs` — Kista's own icons, SVG built from the theme palette (`omarchy.rs`).
+- `src/portal.rs` — the xdg-desktop-portal FileChooser backend, `kista --portal`, a process of its
+  own. `src/chooser.rs` — its dialog, a `Browser` window with a bar. `src/foreign.rs` — the dialog's
+  parent window. `data/dialogs.sh` registers it.
 - `src/devices.rs` — GIO on its own thread (volumes, mounts, passwords).
 
 The UI font is never monospace. Test the window on a hidden workspace, from the repo root, with
