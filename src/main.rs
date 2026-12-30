@@ -25,6 +25,7 @@ mod recent_servers;
 mod search;
 mod service;
 mod settings;
+mod share;
 mod thumbs;
 mod trash;
 mod util;
