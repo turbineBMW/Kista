@@ -6,6 +6,7 @@
 
 mod actions;
 mod apps;
+mod band;
 mod clipboard;
 mod devices;
 mod dialogs;
@@ -19,6 +20,7 @@ mod pane;
 mod pathbar;
 mod places;
 mod power_profile;
+mod quicklook;
 mod recent_servers;
 mod search;
 mod service;

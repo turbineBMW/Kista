@@ -292,6 +292,15 @@ fn make(req: &Request) -> Option<Vec<u8>> {
     fs::read(&cached).ok().or_else(|| encode(&image, &uri, mtime))
 }
 
+/// A picture of the file, at most `size` pixels a side, made afresh and not cached. Slow: run it
+/// off the UI thread.
+pub fn picture(path: &Path, mime: &str, size: u32) -> Option<image::RgbaImage> {
+    match native_format(mime) {
+        Some(format) => scale_native(path, format, size),
+        None => run_thumbnailer(path, &file_uri(path), mime, size),
+    }
+}
+
 fn stamp_matches(png_bytes: &[u8], mtime: u64) -> bool {
     let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     let Ok(reader) = decoder.read_info() else { return false };

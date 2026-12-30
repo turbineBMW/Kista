@@ -39,6 +39,8 @@ see-through, going opaque in power-saver.
   folders too when you turn that on.
 - **One Kista:** a second `kista` hands its folders to the running one, which opens them in a new
   window.
+- **Quick Look:** Space shows the selected file in a popup: pictures, videos, PDFs and text. The
+  arrow keys move to the next file; Space or Esc closes it.
 - **Opening:** default apps, Open With (with "always use this"), Open in Terminal (Omarchy's
   terminal), Set as Background, and Add to the theme's backgrounds.
 - **Properties:** size counted in the background, dates, owner and permissions, the

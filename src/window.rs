@@ -11,7 +11,7 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    input::Input,
+    input::{Escape as InputEscape, Input},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     popover::Popover,
@@ -714,6 +714,11 @@ impl Browser {
             Some(input) => h_flex()
                 .flex_1()
                 .gap_1()
+                // The box is outside the pane, whose own Escape never hears this one.
+                .capture_action(cx.listener(|t, _: &InputEscape, w, cx| {
+                    t.search(w, cx);
+                    cx.stop_propagation();
+                }))
                 .child(
                     div().flex_1().child(
                         Input::new(&input)

@@ -213,6 +213,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
     (
         "Selecting and viewing",
         &[
+            ("Space", "Quick Look at the selected file"),
             ("Ctrl+A", "Select all"),
             ("Ctrl+Shift+I", "Invert the selection"),
             ("Shift+arrows", "Extend the selection"),

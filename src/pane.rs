@@ -23,6 +23,7 @@ use crate::icons::{self, IconKind};
 use crate::listing::{self, Entry};
 use crate::omarchy::IconColors;
 use crate::places::Location;
+use crate::quicklook::{self, Content};
 use crate::settings::{ClickMode, Settings, SortKey, ViewMode};
 use crate::util::{format_count, format_date, format_size};
 
@@ -79,6 +80,24 @@ pub struct SearchUi {
     pub recursive: bool,
 }
 
+/// A rubber band: where it started (content space), where the mouse is now (window space), and
+/// what was selected before it, which it adds to.
+struct Band {
+    start: (f32, f32),
+    pointer: Point<Pixels>,
+    base: HashSet<PathBuf>,
+    /// The mouse has moved far enough to be a band rather than a click.
+    moved: bool,
+}
+
+/// The Quick Look popup: the file it shows, and what's been read of it.
+struct QuickLook {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    content: Content,
+    _load: Task<()>,
+}
+
 pub struct Pane {
     pub location: Location,
     back: Vec<Location>,
@@ -107,6 +126,12 @@ pub struct Pane {
     type_ahead: (String, Instant),
     /// A row took the last mouse press (so the background doesn't clear the selection).
     row_pressed: bool,
+    /// The last left press was on a row or tile, so its release may act on it.
+    press_on_row: bool,
+    /// A rubber band being dragged from the view's background.
+    band: Option<Band>,
+    _autoscroll: Option<Task<()>>,
+    quick_look: Option<QuickLook>,
     /// The folder is on a network share or a phone: no counting or thumbnails.
     remote: bool,
     starred: Rc<HashSet<PathBuf>>,
@@ -168,6 +193,10 @@ impl Pane {
             select_after_load: Vec::new(),
             type_ahead: (String::new(), Instant::now()),
             row_pressed: false,
+            press_on_row: false,
+            band: None,
+            _autoscroll: None,
+            quick_look: None,
             remote: false,
             starred: Rc::new(crate::places::starred().into_iter().collect()),
             view_mode: ViewMode::List,
@@ -487,6 +516,7 @@ impl Pane {
         if !self.location.is_dir() {
             return;
         }
+        self.close_quick_look(cx);
         if self.search.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search this folder and below"));
             let sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
@@ -726,6 +756,7 @@ impl Pane {
         if entries.is_empty() {
             return;
         }
+        self.close_quick_look(cx);
         if new_tab {
             for e in entries.iter().filter(|e| e.is_dir) {
                 cx.emit(PaneEvent::OpenInNewTab(e.path.clone()));
@@ -1084,6 +1115,7 @@ pub fn is_image(e: &Entry) -> bool {
 impl Pane {
     fn press(&mut self, pos: usize, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.row_pressed = true;
+        self.press_on_row = true;
         window.focus(&self.focus, cx);
         let Some(path) = self.entry_at(pos).map(|e| e.path.clone()) else { return };
         let m = event.modifiers;
@@ -1112,7 +1144,8 @@ impl Pane {
 
     fn release(&mut self, pos: usize, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = event.modifiers;
-        if m.control || m.shift {
+        // A rubber band (or anything else that started off the rows) ends here: not a click.
+        if m.control || m.shift || !std::mem::take(&mut self.press_on_row) || self.band.is_some() {
             return;
         }
         let Some(path) = self.entry_at(pos).map(|e| e.path.clone()) else { return };
@@ -1135,14 +1168,357 @@ impl Pane {
         }
     }
 
-    fn press_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// A press on the view outside any row or tile. A left press (`at` is where) also starts a
+    /// rubber band; with Ctrl or Shift the band adds to the selection instead of replacing it.
+    fn press_background(&mut self, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.row_pressed) {
             return;
         }
+        self.press_on_row = false;
         window.focus(&self.focus, cx);
-        if !window.modifiers().control && !self.selected.is_empty() {
+        let m = window.modifiers();
+        let keep = m.control || m.shift;
+        if let Some(at) = at
+            && !self.shown.is_empty()
+        {
+            self.band = Some(Band {
+                start: self.content_point(at),
+                pointer: at,
+                base: if keep { self.selected.clone() } else { HashSet::new() },
+                moved: false,
+            });
+            self.autoscroll(cx);
+        }
+        if !keep && !self.selected.is_empty() {
             self.clear_selection(cx);
         }
+    }
+
+    // ---------- rubber band ----------
+
+    /// A window position in the view's content space (unscrolled, 0,0 at the first row).
+    fn content_point(&self, at: Point<Pixels>) -> (f32, f32) {
+        let scroll = self.scroll.0.borrow();
+        let (bounds, offset) = (scroll.base_handle.bounds(), scroll.base_handle.offset());
+        (f32::from(at.x - bounds.origin.x - offset.x), f32::from(at.y - bounds.origin.y - offset.y))
+    }
+
+    fn band_layout(&self) -> crate::band::Layout {
+        if self.is_grid_now() {
+            let (w, h) = Self::tile_size(self.grid_icon);
+            crate::band::Layout::Grid { cols: self.columns(), w, h }
+        } else {
+            crate::band::Layout::List { row: (self.list_icon + 12.).max(32.), width: self.size.get().0 }
+        }
+    }
+
+    fn drag_band(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(band) = &mut self.band else { return };
+        band.pointer = at;
+        self.update_band(cx);
+    }
+
+    /// Selects what's under the band (plus what was selected before, with Ctrl or Shift).
+    fn update_band(&mut self, cx: &mut Context<Self>) {
+        let layout = self.band_layout();
+        let end = self.band.as_ref().map(|b| self.content_point(b.pointer));
+        let (Some(band), Some(end)) = (&mut self.band, end) else { return };
+        if !band.moved {
+            // A click that wobbles a little isn't a band.
+            if (end.0 - band.start.0).abs() < 4. && (end.1 - band.start.1).abs() < 4. {
+                return;
+            }
+            band.moved = true;
+        }
+        let mut selected = band.base.clone();
+        for pos in crate::band::hits(layout, self.shown.len(), band.start, end) {
+            selected.insert(self.entries[self.shown[pos]].path.clone());
+        }
+        if selected != self.selected {
+            self.selected = selected;
+            cx.emit(PaneEvent::Changed);
+        }
+        cx.notify();
+    }
+
+    fn end_band(&mut self, cx: &mut Context<Self>) {
+        let Some(band) = self.band.take() else { return };
+        self._autoscroll = None;
+        if band.moved {
+            // The keyboard carries on from the first item the band took.
+            let first = self.shown.iter().position(|&ix| {
+                let path = &self.entries[ix].path;
+                self.selected.contains(path) && !band.base.contains(path)
+            });
+            if first.is_some() {
+                self.cursor = first;
+                self.anchor = first;
+            }
+        }
+        cx.notify();
+    }
+
+    /// While the band is held above or below the view, scroll towards it (faster the further out
+    /// it is), and follow the wheel too.
+    fn autoscroll(&mut self, cx: &mut Context<Self>) {
+        let mut last = None;
+        self._autoscroll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let alive = this.update(cx, |this, cx| {
+                    let Some(band) = &this.band else { return false };
+                    if !band.moved {
+                        return true;
+                    }
+                    let handle = this.scroll.0.borrow().base_handle.clone();
+                    let bounds = handle.bounds();
+                    let y = band.pointer.y;
+                    let out = if y < bounds.top() {
+                        f32::from(y - bounds.top())
+                    } else if y > bounds.bottom() {
+                        f32::from(y - bounds.bottom())
+                    } else {
+                        0.
+                    };
+                    let mut offset = handle.offset();
+                    if out != 0. {
+                        let rows = if this.is_grid_now() {
+                            this.shown.len().div_ceil(this.columns()) as f32 * (Self::tile_size(this.grid_icon).1 + 8.)
+                        } else {
+                            this.shown.len() as f32 * (this.list_icon + 12.).max(32.)
+                        };
+                        let lowest = (f32::from(bounds.size.height) - rows).min(0.);
+                        let y = (f32::from(offset.y) - (out / 3.).clamp(-40., 40.)).clamp(lowest, 0.);
+                        offset.y = px(y);
+                        handle.set_offset(offset);
+                    }
+                    if last != Some(offset) {
+                        last = Some(offset);
+                        this.update_band(cx);
+                    }
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// The band's rectangle in the view, and the mouse listeners that drag and end it (they're
+    /// window-wide, so the band follows the mouse out of the view).
+    fn render_band(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let band = self.band.as_ref()?;
+        let weak = cx.entity().downgrade();
+        let listeners = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let w = weak.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ = w.update(cx, |this, cx| match ev.pressed_button {
+                            Some(MouseButton::Left) => this.drag_band(ev.position, cx),
+                            _ => this.end_band(cx),
+                        });
+                    }
+                });
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        let _ = weak.update(cx, |this, cx| this.end_band(cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full();
+        let mut el = div().absolute().size_full().child(listeners);
+        if band.moved {
+            // Back from content space to the view's, clipped to the view.
+            let offset = self.scroll.0.borrow().base_handle.offset();
+            let (ox, oy) = (f32::from(offset.x), f32::from(offset.y));
+            let end = self.content_point(band.pointer);
+            let (w, h) = self.size.get();
+            let x0 = (band.start.0.min(end.0) + ox).clamp(0., w);
+            let x1 = (band.start.0.max(end.0) + ox).clamp(0., w);
+            let y0 = (band.start.1.min(end.1) + oy).clamp(0., h);
+            let y1 = (band.start.1.max(end.1) + oy).clamp(0., h);
+            let accent = cx.theme().primary;
+            el = el.child(
+                div()
+                    .absolute()
+                    .left(px(x0))
+                    .top(px(y0))
+                    .w(px(x1 - x0))
+                    .h(px(y1 - y0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(accent.opacity(0.8))
+                    .bg(accent.opacity(0.15)),
+            );
+        }
+        Some(el.into_any_element())
+    }
+
+    // ---------- Quick Look ----------
+
+    /// The file Quick Look shows: the one the keyboard is on, else the first selected.
+    fn looked_at(&self) -> Option<&Entry> {
+        self.cursor
+            .and_then(|pos| self.entry_at(pos))
+            .filter(|e| self.selected.contains(&e.path))
+            .or_else(|| self.shown.iter().map(|&ix| &self.entries[ix]).find(|e| self.selected.contains(&e.path)))
+    }
+
+    pub fn toggle_quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_look.is_some() {
+            self.close_quick_look(cx);
+        } else if let Some(entry) = self.looked_at().cloned() {
+            self.show_quick_look(entry, window, cx);
+        }
+    }
+
+    fn close_quick_look(&mut self, cx: &mut Context<Self>) {
+        let Some(look) = self.quick_look.take() else { return };
+        if let Content::Picture(image, _) = look.content {
+            // Deferred, so the window being updated now frees its copy too.
+            cx.defer(move |cx| cx.drop_image(image, None));
+        }
+        cx.notify();
+    }
+
+    fn show_quick_look(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+        // Holding an arrow key down passes files by without reading each one.
+        let wait = if self.quick_look.is_some() { 80 } else { 0 };
+        self.close_quick_look(cx);
+        let (path, mime, is_dir) = (entry.path.clone(), entry.mime.clone(), entry.is_dir);
+        let load = cx.spawn_in(window, async move |this, cx| {
+            if is_dir {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_millis(wait)).await;
+            let read = path.clone();
+            let content = cx.background_spawn(async move { quicklook::load(&read, &mime) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(look) = this.quick_look.as_mut().filter(|l| l.path == path) {
+                    look.content = content;
+                    cx.notify();
+                }
+            });
+        });
+        self.quick_look = Some(QuickLook {
+            path: entry.path,
+            modified: entry.modified,
+            content: if is_dir { Content::Icon } else { Content::Loading },
+            _load: load,
+        });
+        cx.notify();
+    }
+
+    /// Follows the selection while Quick Look is open, and closes with it.
+    fn sync_quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(look) = &self.quick_look else { return };
+        match self.looked_at() {
+            Some(e) if e.path == look.path && e.modified == look.modified => {}
+            Some(e) => {
+                let entry = e.clone();
+                self.show_quick_look(entry, window, cx);
+            }
+            None => self.close_quick_look(cx),
+        }
+    }
+
+    fn render_quick_look(
+        &self,
+        colors: &IconColors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let look = self.quick_look.as_ref()?;
+        let entry = self.looked_at()?;
+        let theme = cx.theme();
+        let (w, h) = self.size.get();
+        // What's left for the preview, inside the margins, title and details.
+        let room = ((w - 64.).max(120.), (h - 120.).max(80.));
+        let icon = || {
+            let size = room.1.min(128.);
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(room.0.min(360.)))
+                .h(px(room.1.min(200.)))
+                .child(img(icons::icon(entry.kind, size, colors)).size(px(size)))
+                .into_any_element()
+        };
+        let mut more = false;
+        let body = match &look.content {
+            Content::Picture(image, size) => {
+                let scale = window.scale_factor();
+                let (iw, ih) = quicklook::fit((size.0 / scale, size.1 / scale), room);
+                div()
+                    .flex()
+                    .justify_center()
+                    .min_w(px(room.0.min(360.)))
+                    .child(img(image.clone()).w(px(iw)).h(px(ih)))
+                    .into_any_element()
+            }
+            Content::Text(text, cut) => {
+                more = *cut;
+                div()
+                    .id(SharedString::from(look.path.to_string_lossy().into_owned()))
+                    .w(px(room.0.min(820.)))
+                    .max_h(px(room.1))
+                    .overflow_y_scroll()
+                    .px_4()
+                    .py_2()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_sm()
+                    .child(text.clone())
+                    .into_any_element()
+            }
+            Content::Loading | Content::Icon => icon(),
+        };
+        let mut details = vec![entry.type_description()];
+        match (entry.is_dir, entry.items) {
+            (true, Some(n)) => details.push(format_count(n)),
+            (true, None) => {}
+            _ => details.push(format_size(entry.size)),
+        }
+        details.extend(entry.modified.map(|t| format_date(t, SystemTime::now())));
+        if more {
+            details.push("Only the beginning is shown".into());
+        }
+        let line = || div().max_w(px(room.0)).px_4().overflow_hidden().whitespace_nowrap().text_ellipsis();
+        Some(
+            div()
+                .id("quick-look")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.background.opacity(0.6))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_quick_look(cx)))
+                .child(
+                    v_flex()
+                        .id("quick-look-card")
+                        .occlude()
+                        .items_center()
+                        .overflow_hidden()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .text_color(theme.popover_foreground)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(line().py_2().child(entry.name.clone()))
+                        .child(body)
+                        .child(line().py_2().text_xs().text_color(theme.muted_foreground).child(details.join("  ·  "))),
+                )
+                .into_any_element(),
+        )
     }
 
     fn sort_by(key: SortKey, cx: &mut App) {
@@ -1166,7 +1542,12 @@ impl Pane {
         let Some(ch) = k.key_char.clone().filter(|c| !c.is_empty() && c.chars().all(|ch| !ch.is_control())) else {
             return;
         };
-        if ch == " " && self.type_ahead.0.is_empty() {
+        // Space is Quick Look, unless it's part of a name being typed.
+        if ch == " " && (self.type_ahead.0.is_empty() || self.type_ahead.1.elapsed() > Duration::from_millis(900)) {
+            if !event.is_held {
+                self.toggle_quick_look(window, cx);
+            }
+            cx.stop_propagation();
             return;
         }
         if (ch == "/" || ch == "~") && self.search.is_none() {
@@ -1215,9 +1596,41 @@ struct RowCtx {
     active_border: Hsla,
     drop: Hsla,
     location_column: bool,
+    list_columns: ListColumns,
     trash: bool,
-    type_column: bool,
     accent: Hsla,
+}
+
+/// The list's columns beside Name and Size: those there's room for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ListColumns {
+    /// Its width.
+    location: Option<f32>,
+    kind: bool,
+    modified: bool,
+}
+
+impl ListColumns {
+    /// Keeps Name readable in a narrow window: Location shrinks, then Type goes, then Modified. Name
+    /// and Location share what's left over.
+    fn fit(width: f32, icon: f32, location: bool, kind: bool) -> Self {
+        const GAP: f32 = 12.;
+        const LOCATION: (f32, f32) = (80., 220.);
+        // The padding, icon, shortest Name, Size and star.
+        let mut spare = width - 40. - icon - (GAP + 80.) - (GAP + 92.) - (GAP + 22.);
+        let mut take = |wanted: bool, column: f32| {
+            let fits = wanted && spare >= GAP + column;
+            if fits {
+                spare -= GAP + column;
+            }
+            fits
+        };
+        let location = take(location, LOCATION.0);
+        let modified = take(true, 130.);
+        let kind = take(kind, 150.);
+        let location = location.then(|| (LOCATION.0 + spare.max(0.) / 2.).min(LOCATION.1));
+        Self { location, kind, modified }
+    }
 }
 
 impl RowCtx {
@@ -1426,10 +1839,10 @@ impl RowCtx {
                         )
                     }),
             )
-            .when(self.location_column && icon < 32., |el| {
+            .when_some(self.list_columns.location, |el, width| {
                 el.child(
                     div()
-                        .w(px(220.))
+                        .w(px(width))
                         .flex_none()
                         .text_color(muted)
                         .overflow_hidden()
@@ -1439,7 +1852,7 @@ impl RowCtx {
                 )
             })
             .child(div().w(px(92.)).flex_none().text_right().text_color(muted).child(size_text))
-            .when(self.type_column, |el| {
+            .when(self.list_columns.kind, |el| {
                 el.child(
                     div()
                         .w(px(150.))
@@ -1451,7 +1864,9 @@ impl RowCtx {
                         .child(e.type_description()),
                 )
             })
-            .child(div().w(px(130.)).flex_none().text_color(muted).child(date_text))
+            .when(self.list_columns.modified, |el| {
+                el.child(div().w(px(130.)).flex_none().text_color(muted).child(date_text))
+            })
             .child(div().id(("star", pos)).w(px(22.)).flex_none().flex().justify_center().cursor_pointer().when(
                 !self.trash,
                 |el| {
@@ -1541,12 +1956,14 @@ impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = cx.global::<Settings>().clone();
         self.sync_view(&settings);
+        self.sync_quick_look(window, cx);
         let theme = cx.theme();
         let (bg, fg, muted, border) = (theme.background, theme.foreground, theme.muted_foreground, theme.border);
         let colors = cx.try_global::<IconColors>().cloned().unwrap_or_default();
 
         let root = div()
             .id("pane")
+            .relative()
             .key_context(VIEW)
             .track_focus(&self.focus)
             .size_full()
@@ -1584,7 +2001,9 @@ impl Render for Pane {
                 }
             }))
             .on_action(cx.listener(|this, _: &Escape, _, cx| {
-                if this.search.is_some() {
+                if this.quick_look.is_some() {
+                    this.close_quick_look(cx);
+                } else if this.search.is_some() {
                     this.close_search(cx);
                 } else {
                     this.clear_selection(cx);
@@ -1652,6 +2071,8 @@ impl Render for Pane {
         let grid = settings.view == ViewMode::Grid;
         let icon = if grid { settings.grid_icon } else { settings.list_icon };
         let row_height = (icon + 12.).max(32.);
+        let list_columns =
+            ListColumns::fit(self.size.get().0, icon, location_column && icon < 32., settings.show_type_column);
         let focused = self.focus.contains_focused(window, cx) || self.focus.is_focused(window);
         let theme = cx.theme();
         let drop = theme.drop_target;
@@ -1677,8 +2098,8 @@ impl Render for Pane {
             active_border: theme.list_active_border,
             drop: theme.drop_target,
             location_column,
+            list_columns,
             trash,
-            type_column: settings.show_type_column,
             accent: theme.primary,
         });
 
@@ -1718,9 +2139,11 @@ impl Render for Pane {
 
         let size_cell = self.size.clone();
         let header =
-            (!grid && count > 0).then(|| self.render_header(&settings, location_column, trash, muted, border, cx));
+            (!grid && count > 0).then(|| self.render_header(&settings, list_columns, trash, muted, border, cx));
         let banner = self.render_banner(muted, border, cx);
         let status = self.render_status(cx);
+        let band = self.render_band(cx);
+        let quick_look = self.render_quick_look(&colors, window, cx);
         let dir = self.dir();
         let (dir1, dir2) = (dir.clone(), dir.clone());
         let weak = cx.entity().downgrade();
@@ -1735,8 +2158,11 @@ impl Render for Pane {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.press_background(w, cx)))
-                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, w, cx| this.press_background(w, cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, w, cx| this.press_background(Some(ev.position), w, cx)),
+                    )
+                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, w, cx| this.press_background(None, w, cx)))
                     .when(dir.is_some(), |el| {
                         el.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop.opacity(0.4)))
                             .on_drop(cx.listener(move |this, drag: &DraggedFiles, w, cx| {
@@ -1766,9 +2192,11 @@ impl Render for Pane {
                         .absolute()
                         .size_full(),
                     )
+                    .children(band)
                     .children(status)
                     .context_menu(move |menu, window, cx| file_menu(weak.clone(), menu, window, cx)),
             )
+            .children(quick_look)
             .into_any_element()
     }
 }
@@ -1783,7 +2211,7 @@ impl Pane {
     fn render_header(
         &self,
         settings: &Settings,
-        location_column: bool,
+        columns: ListColumns,
         trash: bool,
         muted: Hsla,
         border: Hsla,
@@ -1815,22 +2243,24 @@ impl Pane {
             .border_color(border)
             .child(div().w(px(icon)).flex_none())
             .child(div().flex_1().min_w_0().child(head("h-name", "Name", Some(SortKey::Name))))
-            .when(location_column && icon < 32., |el| {
-                el.child(div().w(px(220.)).flex_none().child(head(
+            .when_some(columns.location, |el, width| {
+                el.child(div().w(px(width)).flex_none().child(head(
                     "h-loc",
                     if trash { "Original Location" } else { "Location" },
                     None,
                 )))
             })
             .child(div().w(px(92.)).flex_none().flex().justify_end().child(head("h-size", "Size", Some(SortKey::Size))))
-            .when(settings.show_type_column, |el| {
+            .when(columns.kind, |el| {
                 el.child(div().w(px(150.)).flex_none().child(head("h-type", "Type", Some(SortKey::Type))))
             })
-            .child(div().w(px(130.)).flex_none().child(head(
-                "h-mod",
-                if trash { "Deleted" } else { "Modified" },
-                Some(SortKey::Modified),
-            )))
+            .when(columns.modified, |el| {
+                el.child(div().w(px(130.)).flex_none().child(head(
+                    "h-mod",
+                    if trash { "Deleted" } else { "Modified" },
+                    Some(SortKey::Modified),
+                )))
+            })
             .child(div().w(px(22.)).flex_none())
             .into_any_element()
             .into_element()
@@ -2156,6 +2586,7 @@ fn file_menu(pane: WeakEntity<Pane>, menu: PopupMenu, window: &mut Window, cx: &
             return menu.item(PopupMenuItem::new("Empty Trash…").on_click(|_, w, cx| Pane::empty_trash(w, cx)));
         }
         return menu
+            .item(on("Quick Look", Rc::new(|p, w, cx| p.toggle_quick_look(w, cx))))
             .item(on("Restore From Trash", Rc::new(|p, _, cx| p.restore_selected(cx))))
             .separator()
             .item(act("Delete Permanently…", Box::new(DeletePermanently)))
@@ -2250,6 +2681,7 @@ fn file_menu(pane: WeakEntity<Pane>, menu: PopupMenu, window: &mut Window, cx: &
     let in_dir = location.is_dir();
 
     let mut menu = menu.item(act("Open", Box::new(Open)));
+    menu = menu.item(on("Quick Look", Rc::new(|p, w, cx| p.toggle_quick_look(w, cx))));
     if all_dirs {
         menu = menu.item(act("Open in New Tab", Box::new(OpenInNewTab))).item(on(
             "Open in New Window",
@@ -2404,5 +2836,28 @@ impl Pane {
     /// Select these once the folder has been read.
     pub fn select_when_loaded(&mut self, paths: Vec<PathBuf>) {
         self.select_after_load = paths;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ListColumns;
+
+    #[test]
+    fn list_columns_leave_room_for_the_name() {
+        let all = ListColumns { location: Some(220.), kind: true, modified: true };
+        assert_eq!(ListColumns::fit(1000., 24., true, true), all);
+        // Location shrinks before Type goes, and Modified goes last.
+        let fit = ListColumns::fit(750., 24., true, true);
+        assert!(fit.kind && fit.modified && fit.location.unwrap() < 220.);
+        let fit = ListColumns::fit(600., 24., true, true);
+        assert!(!fit.kind && fit.modified && fit.location.is_some());
+        let fit = ListColumns::fit(470., 24., true, true);
+        assert!(!fit.kind && !fit.modified && fit.location.is_some());
+        assert_eq!(
+            ListColumns::fit(446., 24., false, true),
+            ListColumns { location: None, kind: false, modified: true }
+        );
+        assert_eq!(ListColumns::fit(0., 24., true, true), ListColumns { location: None, kind: false, modified: false });
     }
 }
