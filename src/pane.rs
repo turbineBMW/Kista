@@ -147,6 +147,11 @@ pub struct Pane {
     grid_icon: f32,
     list_icon: f32,
     pub connect_input: Entity<InputState>,
+    /// Computers in Other Locations, or a server's shares.
+    network: crate::network::Listing,
+    _browse: Option<Task<()>>,
+    /// The address being connected to.
+    connecting: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -212,6 +217,9 @@ impl Pane {
             grid_icon: 96.,
             list_icon: 24.,
             connect_input,
+            network: Default::default(),
+            _browse: None,
+            connecting: None,
             _subscriptions: subscriptions,
         };
         pane.sync_view(&settings);
@@ -307,6 +315,10 @@ impl Pane {
     }
 
     pub fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.location, Location::Server(_)) {
+            self.navigate(Location::Other, window, cx);
+            return;
+        }
         if let Some(parent) = self.location.path().and_then(Path::parent).map(Path::to_path_buf) {
             self.navigate(Location::Dir(parent), window, cx);
         }
@@ -333,6 +345,7 @@ impl Pane {
         self.error = None;
         let location = self.location.clone();
         self.watch(cx);
+        self.browse(cx);
         self.starred = Rc::new(crate::places::starred().into_iter().collect());
         self._load = Some(cx.spawn(async move |this, cx| {
             let task_location = location.clone();
@@ -361,7 +374,7 @@ impl Pane {
                             })
                             .collect()),
                         Location::Trash => Ok(crate::trash::list()),
-                        Location::Other => Ok(Vec::new()),
+                        Location::Other | Location::Server(_) => Ok(Vec::new()),
                     };
                     (entries, remote)
                 })
@@ -480,6 +493,51 @@ impl Pane {
         }));
     }
 
+    /// List the network in Other Locations, or a server's shares. GVfs finds computers over several
+    /// seconds, so Other Locations keeps asking while it is open.
+    fn browse(&mut self, cx: &mut Context<Self>) {
+        self._browse = None;
+        self.network = Default::default();
+        let (uri, keep_looking) = match &self.location {
+            Location::Other => (crate::network::NETWORK.to_string(), true),
+            Location::Server(uri) => (uri.clone(), false),
+            _ => return,
+        };
+        if cfg!(test) {
+            return;
+        }
+        self.network.busy = true;
+        let devices = crate::devices::entity(cx);
+        self._browse = Some(cx.spawn(async move |this, cx| {
+            for round in 0u32.. {
+                let rx = devices.read_with(cx, |d, _| d.browse(&uri));
+                let result = rx.recv().await.unwrap_or_else(|_| Err("GVfs didn't answer.".into()));
+                let settled = !keep_looking || round >= 5;
+                let alive = this.update(cx, |this, cx| {
+                    let before = (this.network.busy, this.network.error.is_some(), this.network.found.len());
+                    this.network.busy = !settled;
+                    match result {
+                        Ok(found) => {
+                            let same = this.network.found == found;
+                            this.network.found = found;
+                            this.network.error = None;
+                            if same && before == (this.network.busy, false, this.network.found.len()) {
+                                return;
+                            }
+                        }
+                        Err(e) => this.network.error = Some(e),
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() || !keep_looking {
+                    break;
+                }
+                let pause = if settled { 10 } else { 2 };
+                cx.background_executor().timer(Duration::from_secs(pause)).await;
+            }
+        }));
+    }
+
     /// Watch the folder (or the trash, or the recent list) and reload when it changes.
     fn watch(&mut self, cx: &mut Context<Self>) {
         use notify::{RecursiveMode, Watcher as _};
@@ -490,7 +548,7 @@ impl Pane {
             Location::Trash => crate::trash::trash_dirs().into_iter().flat_map(|d| [d.join("files")]).collect(),
             Location::Recent => vec![crate::util::xdg_data_home()],
             Location::Starred => vec![crate::util::data_dir()],
-            Location::Other => Vec::new(),
+            Location::Other | Location::Server(_) => Vec::new(),
         };
         if targets.is_empty() || cfg!(test) {
             return;
@@ -1104,19 +1162,32 @@ impl Pane {
 
     /// Connect to a GVfs address (`smb://`, `sftp://`…) and go there.
     pub fn connect(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = window;
+        crate::recent_servers::remember(&uri);
+        if crate::network::is_server(&uri) {
+            // A server has shares and no folder: its page connects and lists them.
+            self.navigate(Location::Server(uri), window, cx);
+            return;
+        }
         let devices = crate::devices::entity(cx);
         let rx = devices.read(cx).mount_uri(&uri);
-        crate::recent_servers::remember(&uri);
+        let from = self.location.clone();
+        self.connecting = Some(uri.clone());
         self.loading = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = rx.recv().await.unwrap_or_else(|_| Err("Couldn't connect.".into()));
             let _ = this.update_in(cx, |this, window, cx| {
-                this.loading = false;
+                // A slow server doesn't pull you away from where you went meanwhile.
+                let current = this.connecting.as_ref() == Some(&uri);
+                if current {
+                    this.connecting = None;
+                    this.loading = false;
+                    cx.notify();
+                }
                 match result {
-                    Ok(path) => this.navigate(Location::Dir(path), window, cx),
-                    Err(e) if e == "Cancelled" => cx.notify(),
+                    Ok(path) if current && this.location == from => this.navigate(Location::Dir(path), window, cx),
+                    Ok(_) => {}
+                    Err(e) if e == "Cancelled" => {}
                     Err(e) => cx.emit(PaneEvent::Notice(format!("Couldn't connect to {uri}: {e}"))),
                 }
             });
@@ -2113,6 +2184,9 @@ impl Render for Pane {
         if self.location == Location::Other {
             return root.child(self.render_other(window, cx)).into_any_element();
         }
+        if let Location::Server(uri) = self.location.clone() {
+            return root.child(self.render_server(&uri, cx)).into_any_element();
+        }
 
         let trash = self.location == Location::Trash;
         let location_column =
@@ -2551,6 +2625,7 @@ impl Pane {
                 h_flex()
                     .id(("place", ix))
                     .h(px(52.))
+                    .flex_none()
                     .px_3()
                     .gap_3()
                     .rounded_lg()
@@ -2574,6 +2649,21 @@ impl Pane {
                         });
                     })
             }))
+            .child(section("On the Network"))
+            .children(self.network.found.iter().enumerate().map(|(ix, found)| {
+                self.render_found(ix, "server", found, crate::network::describe(&found.uri), cx)
+            }))
+            .when(self.network.found.is_empty(), |el| {
+                let text = match (&self.network.error, self.network.busy) {
+                    (_, true) => "Looking for computers…".to_string(),
+                    (Some(e), false) => format!("Couldn't look for computers: {e}"),
+                    (None, false) => "No computers found. You can still connect by address below.".to_string(),
+                };
+                el.child(div().px_3().py_2().text_sm().text_color(muted).child(text))
+            })
+            .children(crate::network::missing_backends().into_iter().map(|(package, finds)| {
+                div().px_3().text_xs().text_color(muted).child(format!("Install {package} to find {finds}."))
+            }))
             .child(section("Connect to Server"))
             .child(
                 h_flex()
@@ -2596,6 +2686,7 @@ impl Pane {
                     h_flex()
                         .id(("server", ix))
                         .h(px(36.))
+                    .flex_none()
                         .px_3()
                         .gap_3()
                         .rounded_lg()
@@ -2612,6 +2703,107 @@ impl Pane {
                 }))
             })
             .child(div().h(px(1.)).bg(border).my_4())
+            .into_any_element()
+    }
+
+    /// A computer or a share, which connects when clicked.
+    fn render_found(
+        &self,
+        ix: usize,
+        icon: &str,
+        found: &crate::network::Found,
+        info: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (fg, muted, hover) = (theme.foreground, theme.muted_foreground, theme.list_hover);
+        let info = if self.connecting.as_ref() == Some(&found.uri) { "Connecting…".to_string() } else { info };
+        let uri = found.uri.clone();
+        h_flex()
+            .id(("found", ix))
+            .h(px(52.))
+            .flex_none()
+            .px_3()
+            .gap_3()
+            .rounded_lg()
+            .hover(|s| s.bg(hover))
+            .cursor_pointer()
+            .child(Icon::empty().path(format!("icons/{icon}.svg")).size(px(26.)).text_color(fg))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().text_color(fg).truncate().child(found.name.clone()))
+                    .child(div().text_xs().text_color(muted).truncate().child(info)),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.connecting.as_ref() != Some(&uri) {
+                    this.connect(uri.clone(), window, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// A server's shares.
+    fn render_server(&mut self, uri: &str, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::button::Button;
+        let theme = cx.theme();
+        let (fg, muted) = (theme.foreground, theme.muted_foreground);
+        let name = crate::network::server_name(uri);
+        let listing = &self.network;
+        let message = |title: String, body: Option<String>| {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Icon::empty().path("icons/server.svg").size(px(64.)).text_color(muted))
+                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(title))
+                .children(body.map(|b| div().text_sm().text_color(muted).max_w(px(420.)).text_center().child(b)))
+        };
+        if listing.busy {
+            return message(format!("Connecting to {name}…"), None).into_any_element();
+        }
+        if let Some(e) = &listing.error {
+            let (title, body) = match e.as_str() {
+                "Cancelled" => ("Not Connected".to_string(), None),
+                e => (format!("Couldn't connect to {name}"), Some(e.to_string())),
+            };
+            return message(title, body)
+                .child(
+                    Button::new("retry")
+                        .outline()
+                        .label("Try Again")
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                )
+                .into_any_element();
+        }
+        if listing.found.is_empty() {
+            return message("No Shared Folders".into(), Some(format!("{name} isn't sharing any folders with you.")))
+                .into_any_element();
+        }
+        v_flex()
+            .id("shares")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_1()
+            .child(
+                div()
+                    .pb_1()
+                    .px_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(format!("Shared by {name}")),
+            )
+            .children(
+                listing
+                    .found
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, found)| self.render_found(ix, "folder", found, found.uri.clone(), cx)),
+            )
             .into_any_element()
     }
 }

@@ -18,8 +18,10 @@ pub enum Location {
     Recent,
     Starred,
     Trash,
-    /// Drives, mounts and Connect to Server.
+    /// Drives, mounts, the network and Connect to Server.
     Other,
+    /// A file server's shares, by its address (`smb://nas/`). A share is a `Dir` once connected.
+    Server(String),
 }
 
 impl Location {
@@ -30,6 +32,7 @@ impl Location {
             Location::Starred => "Starred".into(),
             Location::Trash => "Trash".into(),
             Location::Other => "Other Locations".into(),
+            Location::Server(uri) => crate::network::server_name(uri),
         }
     }
 

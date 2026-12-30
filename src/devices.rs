@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use crate::network::Found;
 use gio::prelude::*;
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global};
 
@@ -83,6 +84,7 @@ enum Command {
     Mount { id: String, done: smol::channel::Sender<Result<PathBuf, String>> },
     Unmount { id: String, eject: bool, done: smol::channel::Sender<Result<(), String>> },
     MountUri { uri: String, done: smol::channel::Sender<Result<PathBuf, String>> },
+    Browse { uri: String, done: smol::channel::Sender<Result<Vec<Found>, String>> },
 }
 
 pub struct Devices {
@@ -153,6 +155,14 @@ impl Devices {
     pub fn mount_uri(&self, uri: &str) -> smol::channel::Receiver<Result<PathBuf, String>> {
         let (done, rx) = smol::channel::bounded(1);
         let _ = self.commands.try_send(Command::MountUri { uri: uri.into(), done });
+        rx
+    }
+
+    /// What is on the network (`network:///`), or a server's shares (`smb://nas/`), which are
+    /// connected to first when they need it.
+    pub fn browse(&self, uri: &str) -> smol::channel::Receiver<Result<Vec<Found>, String>> {
+        let (done, rx) = smol::channel::bounded(1);
+        let _ = self.commands.try_send(Command::Browse { uri: uri.into(), done });
         rx
     }
 }
@@ -428,7 +438,53 @@ fn handle(cmd: Command, known: &Rc<RefCell<Known>>, ask_tx: &smol::channel::Send
                 }
             });
         }
+        Command::Browse { uri, done } => {
+            let op = operation(ask_tx, ctx);
+            ctx.spawn_local(async move {
+                let _ = done.try_send(browse(&uri, &op).await.map_err(|e| error_text(&e)));
+            });
+        }
     }
+}
+
+async fn browse(uri: &str, op: &gio::MountOperation) -> Result<Vec<Found>, glib::Error> {
+    match children(uri).await {
+        Err(e) if e.matches(gio::IOErrorEnum::NotMounted) => {
+            let dir = gio::File::for_uri(uri);
+            match dir.mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(op)).await {
+                Err(e) if !e.matches(gio::IOErrorEnum::AlreadyMounted) => Err(e),
+                _ => children(uri).await,
+            }
+        }
+        other => other,
+    }
+}
+
+/// What an address holds. This uses GIO's blocking calls on a worker thread: with its async ones,
+/// GVfs never answers a second listing from the same service.
+async fn children(uri: &str) -> Result<Vec<Found>, glib::Error> {
+    let uri = uri.to_string();
+    let list = move || {
+        let dir = gio::File::for_uri(&uri);
+        let children = dir.enumerate_children(
+            "standard::name,standard::display-name,standard::target-uri",
+            gio::FileQueryInfoFlags::NONE,
+            gio::Cancellable::NONE,
+        )?;
+        let mut found = Vec::new();
+        for info in children {
+            let info = info?;
+            let target = info
+                .attribute_string("standard::target-uri")
+                .map(|t| crate::network::with_port(&uri, &t))
+                .unwrap_or_else(|| dir.child(info.name()).uri().to_string());
+            found.push(Found { name: info.display_name().to_string(), uri: target });
+        }
+        Ok(crate::network::tidy(found))
+    };
+    gio::spawn_blocking(list)
+        .await
+        .unwrap_or_else(|_| Err(glib::Error::new(gio::IOErrorEnum::Failed, "The listing stopped.")))
 }
 
 fn error_text(e: &glib::Error) -> String {

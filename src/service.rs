@@ -96,6 +96,7 @@ fn location_uri(location: &Location) -> String {
         Location::Starred => "starred:///".into(),
         Location::Trash => "trash:///".into(),
         Location::Other => "other-locations:///".into(),
+        Location::Server(uri) => uri.clone(),
     }
 }
 
@@ -105,6 +106,7 @@ fn location_from_uri(uri: &str) -> Option<Location> {
         "starred:///" => Location::Starred,
         "trash:///" => Location::Trash,
         "other-locations:///" => Location::Other,
+        _ if crate::network::is_server(uri) => Location::Server(uri.into()),
         _ => Location::Dir(crate::util::path_from_uri(uri)?),
     })
 }
@@ -181,6 +183,7 @@ mod tests {
             (Location::Recent, None),
             (Location::Starred, None),
             (Location::Other, None),
+            (Location::Server("smb://nas.local:1445/".into()), None),
         ];
         assert_eq!(decode(&encode(&targets)), targets);
     }
