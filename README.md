@@ -43,6 +43,8 @@ see-through, going opaque in power-saver.
   arrow keys move to the next file; Space or Esc closes it.
 - **Opening:** default apps, Open With (with "always use this"), Open in Terminal (Omarchy's
   terminal), Set as Background, and Add to the theme's backgrounds.
+- **Sending and converting:** Send via LocalSend, send to a phone paired with KDE Connect, and
+  transcode pictures and videos (Omarchy's transcoder), each when its program is installed.
 - **Properties:** size counted in the background, dates, owner and permissions, the
   executable switch, free space.
 - **Thumbnails:** shared with every freedesktop app (`~/.cache/thumbnails`). Pictures are

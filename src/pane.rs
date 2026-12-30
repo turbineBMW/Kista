@@ -25,6 +25,7 @@ use crate::omarchy::IconColors;
 use crate::places::Location;
 use crate::quicklook::{self, Content};
 use crate::settings::{ClickMode, Settings, SortKey, ViewMode};
+use crate::share;
 use crate::util::{format_count, format_date, format_size};
 
 pub enum PaneEvent {
@@ -2562,6 +2563,9 @@ trait Pipe: Sized {
 
 impl<T> Pipe for T {}
 
+/// What a menu entry does to the pane.
+type OnPane = Rc<dyn Fn(&mut Pane, &mut Window, &mut Context<Pane>)>;
+
 /// The right-click menu: for the selection, or for the folder when nothing is selected.
 fn file_menu(pane: WeakEntity<Pane>, menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
     let Some(this) = pane.upgrade() else { return menu };
@@ -2572,7 +2576,6 @@ fn file_menu(pane: WeakEntity<Pane>, menu: PopupMenu, window: &mut Window, cx: &
     let settings = cx.global::<Settings>().clone();
     let menu = menu.action_context(focus);
     let act = |label: &str, action: Box<dyn Action>| PopupMenuItem::new(label.to_string()).action(action);
-    type OnPane = Rc<dyn Fn(&mut Pane, &mut Window, &mut Context<Pane>)>;
     let on = move |label: &str, f: OnPane| {
         let pane = pane.clone();
         PopupMenuItem::new(label.to_string()).on_click(move |_, window, cx| {
@@ -2773,6 +2776,7 @@ fn file_menu(pane: WeakEntity<Pane>, menu: PopupMenu, window: &mut Window, cx: &
             }),
         ));
     }
+    menu = share_menu(menu, &selection, on.clone(), window, cx);
     if images && crate::apps::can_set_wallpaper() {
         let path = first.path.clone();
         let path2 = first.path.clone();
@@ -2795,6 +2799,79 @@ fn file_menu(pane: WeakEntity<Pane>, menu: PopupMenu, window: &mut Window, cx: &
         menu = menu.item(act("Delete Permanently…", Box::new(DeletePermanently)));
     }
     menu.separator().item(act("Properties", Box::new(Properties)))
+}
+
+/// The entries that hand the files to another program, for the programs there are.
+fn share_menu(
+    menu: PopupMenu,
+    selection: &[Entry],
+    on: impl Fn(&str, OnPane) -> PopupMenuItem + 'static,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let paths: Vec<PathBuf> = selection.iter().map(|e| e.path.clone()).collect();
+    let media: Vec<PathBuf> =
+        selection.iter().filter(|e| !e.is_dir && share::can_transcode(&e.mime)).map(|e| e.path.clone()).collect();
+    // KDE Connect sends files, not folders.
+    let devices = if selection.iter().any(|e| e.is_dir) { Vec::new() } else { share::devices() };
+    let localsend = share::can_localsend();
+    if media.is_empty() && devices.is_empty() && !localsend {
+        return menu;
+    }
+
+    let mut menu = menu.separator();
+    if localsend {
+        let paths = paths.clone();
+        menu = menu.item(on(
+            "Send via LocalSend",
+            Rc::new(move |_, _, cx| {
+                if let Err(e) = share::localsend(&paths) {
+                    cx.emit(PaneEvent::Notice(e));
+                }
+            }),
+        ));
+    }
+    let transcode = (!media.is_empty()).then(|| {
+        let label =
+            if media.len() == 1 { "Transcode…".into() } else { format!("Transcode {} Items…", media.len()) };
+        on(
+            &label,
+            Rc::new(move |_, _, cx| {
+                if let Err(e) = share::transcode(&media) {
+                    cx.emit(PaneEvent::Notice(e));
+                }
+            }),
+        )
+    });
+    let to_device = move |label: &str, device: share::Device| {
+        let paths = paths.clone();
+        on(
+            label,
+            Rc::new(move |_, _, cx| {
+                let (device, paths) = (device.clone(), paths.clone());
+                let sent = cx.background_spawn(async move { share::send_to_device(&device, &paths) });
+                cx.spawn(async move |this, cx| {
+                    if let Err(e) = sent.await {
+                        let _ = this.update(cx, |_, cx| cx.emit(PaneEvent::Notice(e)));
+                    }
+                })
+                .detach();
+            }),
+        )
+    };
+    match devices.as_slice() {
+        [] => {}
+        [device] => menu = menu.item(to_device(&format!("Send to {}", device.name), device.clone())),
+        _ => {
+            menu = menu.submenu("Send to Device", window, cx, move |mut m, _, _| {
+                for device in &devices {
+                    m = m.item(to_device(&device.name, device.clone()));
+                }
+                m
+            });
+        }
+    }
+    menu.when_some(transcode, |m, item| m.item(item))
 }
 
 fn self_is_search(pane: &Entity<Pane>, cx: &App) -> bool {
