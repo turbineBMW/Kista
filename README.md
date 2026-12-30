@@ -12,7 +12,9 @@ see-through, going opaque in power-saver.
 ```
 
 `./install.sh --default` also makes Kista open folders and answer other apps' "Show in folder"
-(`org.freedesktop.FileManager1`). `./uninstall.sh` removes it
+(`org.freedesktop.FileManager1`). `./install.sh --dialogs` makes other apps' open and save dialogs
+Kista's, through xdg-desktop-portal; restart the portal or log in again to use them.
+`./uninstall.sh` removes it
 (`--purge` also removes settings and stars).
 
 ## What it does
@@ -45,6 +47,9 @@ see-through, going opaque in power-saver.
   terminal), Set as Background, and Add to the theme's backgrounds.
 - **Sending and converting:** Send via LocalSend, send to a phone paired with KDE Connect, and
   transcode pictures and videos (Omarchy's transcoder), each when its program is installed.
+- **Open and save dialogs** for other apps, with Kista's sidebar, views, search and Quick Look.
+  They float over the app that asked. Some apps (X11 ones, mostly) don't say which window that is;
+  a window rule on the class `dev.turbinebmw.Kista.Dialog` floats theirs too.
 - **Properties:** size counted in the background, dates, owner and permissions, the
   executable switch, free space.
 - **Thumbnails:** shared with every freedesktop app (`~/.cache/thumbnails`). Pictures are

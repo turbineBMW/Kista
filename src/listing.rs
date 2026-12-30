@@ -60,7 +60,7 @@ impl Entry {
 }
 
 /// Whether the current user may read (4) or write (2) `path`.
-fn access(path: &Path, mode: i32) -> bool {
+pub fn access(path: &Path, mode: i32) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
     unsafe extern "C" {
         fn access(path: *const std::ffi::c_char, mode: i32) -> i32;

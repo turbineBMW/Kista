@@ -23,6 +23,7 @@ use crate::icons::{self, IconKind};
 use crate::listing::{self, Entry};
 use crate::omarchy::IconColors;
 use crate::places::Location;
+use crate::portal::Picker;
 use crate::quicklook::{self, Content};
 use crate::settings::{ClickMode, Settings, SortKey, ViewMode};
 use crate::share;
@@ -37,6 +38,10 @@ pub enum PaneEvent {
     EditLocation(String),
     /// Something went wrong that the user should hear about.
     Notice(String),
+    /// In a file dialog: the selection is the answer.
+    Picked,
+    /// In a file dialog: Escape, with nothing left to close first.
+    Dismiss,
 }
 
 impl EventEmitter<PaneEvent> for Pane {}
@@ -133,6 +138,8 @@ pub struct Pane {
     band: Option<Band>,
     _autoscroll: Option<Task<()>>,
     quick_look: Option<QuickLook>,
+    /// In a file dialog: what can be picked.
+    picker: Option<Picker>,
     /// The folder is on a network share or a phone: no counting or thumbnails.
     remote: bool,
     starred: Rc<HashSet<PathBuf>>,
@@ -198,6 +205,7 @@ impl Pane {
             band: None,
             _autoscroll: None,
             quick_look: None,
+            picker: None,
             remote: false,
             starred: Rc::new(crate::places::starred().into_iter().collect()),
             view_mode: ViewMode::List,
@@ -424,6 +432,7 @@ impl Pane {
             .iter()
             .enumerate()
             .filter(|(_, e)| settings.show_hidden || !e.hidden)
+            .filter(|(_, e)| self.picker.as_ref().is_none_or(|p| p.shows(e)))
             .map(|(ix, _)| ix)
             .collect();
         self.shown = Rc::new(shown);
@@ -623,6 +632,21 @@ impl Pane {
 
     // ---------- selection ----------
 
+    pub fn has_selection(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
+    /// Make this the file view of a dialog.
+    pub fn set_picker(&mut self, picker: Picker, cx: &mut Context<Self>) {
+        self.picker = Some(picker);
+        self.refilter(cx);
+    }
+
+    /// Only one item may be selected.
+    fn picks_one(&self) -> bool {
+        self.picker.as_ref().is_some_and(|p| !p.multiple)
+    }
+
     pub fn selection(&self) -> Vec<Entry> {
         self.shown.iter().map(|&ix| &self.entries[ix]).filter(|e| self.selected.contains(&e.path)).cloned().collect()
     }
@@ -637,6 +661,7 @@ impl Pane {
 
     fn set_cursor(&mut self, pos: usize, extend: bool, toggle: bool, cx: &mut Context<Self>) {
         let Some(path) = self.entry_at(pos).map(|e| e.path.clone()) else { return };
+        let (extend, toggle) = if self.picks_one() { (false, false) } else { (extend, toggle) };
         if extend {
             let anchor = self.anchor.unwrap_or(pos);
             let (a, b) = if anchor <= pos { (anchor, pos) } else { (pos, anchor) };
@@ -670,12 +695,18 @@ impl Pane {
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        if self.picks_one() {
+            return;
+        }
         self.selected = self.shown.iter().map(|&ix| self.entries[ix].path.clone()).collect();
         cx.emit(PaneEvent::Changed);
         cx.notify();
     }
 
     pub fn invert_selection(&mut self, cx: &mut Context<Self>) {
+        if self.picks_one() {
+            return;
+        }
         self.selected =
             self.shown.iter().map(|&ix| self.entries[ix].path.clone()).filter(|p| !self.selected.contains(p)).collect();
         cx.emit(PaneEvent::Changed);
@@ -758,6 +789,13 @@ impl Pane {
             return;
         }
         self.close_quick_look(cx);
+        if self.picker.is_some() {
+            match entries.as_slice() {
+                [one] if one.is_dir => self.navigate(Location::Dir(one.path.clone()), window, cx),
+                _ => cx.emit(PaneEvent::Picked),
+            }
+            return;
+        }
         if new_tab {
             for e in entries.iter().filter(|e| e.is_dir) {
                 cx.emit(PaneEvent::OpenInNewTab(e.path.clone()));
@@ -1021,6 +1059,13 @@ impl Pane {
     /// Files dropped on a folder (or the view): move within a drive, copy across drives, as
     /// Nautilus does. Ctrl copies, Shift moves, Ctrl+Shift links.
     pub fn drop_paths(&mut self, paths: Vec<PathBuf>, dest: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            // A file dropped on a dialog is being shown to it, not moved.
+            if let Some((dir, path)) = paths.first().and_then(|p| Some((p.parent()?.to_path_buf(), p.clone()))) {
+                self.reveal(dir, Some(path), window, cx);
+            }
+            return;
+        }
         let paths: Vec<PathBuf> = paths
             .into_iter()
             .filter(|p| {
@@ -1120,7 +1165,7 @@ impl Pane {
         window.focus(&self.focus, cx);
         let Some(path) = self.entry_at(pos).map(|e| e.path.clone()) else { return };
         let m = event.modifiers;
-        let single = cx.global::<Settings>().click == ClickMode::Single;
+        let single = cx.global::<Settings>().click == ClickMode::Single && self.picker.is_none();
         if event.click_count >= 2 && !m.control && !m.shift && !single {
             self.selected = HashSet::from([path]);
             self.cursor = Some(pos);
@@ -1150,7 +1195,7 @@ impl Pane {
             return;
         }
         let Some(path) = self.entry_at(pos).map(|e| e.path.clone()) else { return };
-        if cx.global::<Settings>().click == ClickMode::Single {
+        if cx.global::<Settings>().click == ClickMode::Single && self.picker.is_none() {
             self.selected = HashSet::from([path]);
             self.open_selected(false, window, cx);
             return;
@@ -1181,6 +1226,7 @@ impl Pane {
         let keep = m.control || m.shift;
         if let Some(at) = at
             && !self.shown.is_empty()
+            && !self.picks_one()
         {
             self.band = Some(Band {
                 start: self.content_point(at),
@@ -2006,6 +2052,8 @@ impl Render for Pane {
                     this.close_quick_look(cx);
                 } else if this.search.is_some() {
                     this.close_search(cx);
+                } else if this.picker.is_some() {
+                    cx.emit(PaneEvent::Dismiss);
                 } else {
                     this.clear_selection(cx);
                 }
@@ -2347,6 +2395,15 @@ impl Pane {
                     Location::Recent => {
                         (IconKind::File(crate::icons::FileKind::Generic), "No Recent Files".into(), String::new())
                     }
+                    // A dialog leaves out what the app didn't ask for.
+                    _ if self.picker.is_some() && !self.entries.is_empty() => (
+                        IconKind::Folder(crate::icons::FolderGlyph::Plain),
+                        "Nothing to Pick Here".into(),
+                        match self.picker.as_ref().and_then(|p| p.filter.as_ref()) {
+                            Some(filter) => format!("Only {} are shown.", filter.name()),
+                            None => String::new(),
+                        },
+                    ),
                     _ => (IconKind::Folder(crate::icons::FolderGlyph::Plain), "Folder is Empty".into(), String::new()),
                 }
             };
@@ -2379,7 +2436,11 @@ impl Pane {
                 match dirs {
                     0 => format!("{} items selected ({})", many.len(), format_size(bytes)),
                     d if d == many.len() => format!("{d} folders selected"),
-                    d => format!("{d} folders and {} files selected ({})", many.len() - d, format_size(bytes)),
+                    d => {
+                        let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+                        let (dirs, files) = (count(d, "folder"), count(many.len() - d, "file"));
+                        format!("{dirs} and {files} selected ({})", format_size(bytes))
+                    }
                 }
             }
         };
@@ -2593,6 +2654,24 @@ fn file_menu(pane: WeakEntity<Pane>, menu: PopupMenu, window: &mut Window, cx: &
             .item(on("Restore From Trash", Rc::new(|p, _, cx| p.restore_selected(cx))))
             .separator()
             .item(act("Delete Permanently…", Box::new(DeletePermanently)))
+            .separator()
+            .item(act("Properties", Box::new(Properties)));
+    }
+
+    if this.read(cx).picker.is_some() {
+        if selection.is_empty() {
+            return menu
+                .item(act("New Folder…", Box::new(NewFolder)))
+                .separator()
+                .item(act("Show Hidden Files", Box::new(ToggleHidden)).checked(settings.show_hidden))
+                .item(act("List View", Box::new(ListView)).checked(settings.view == ViewMode::List))
+                .item(act("Grid View", Box::new(GridView)).checked(settings.view == ViewMode::Grid));
+        }
+        return menu
+            .item(on("Quick Look", Rc::new(|p, w, cx| p.toggle_quick_look(w, cx))))
+            .separator()
+            .item(act("Rename…", Box::new(Rename)))
+            .item(act("Copy Path", Box::new(CopyPath)))
             .separator()
             .item(act("Properties", Box::new(Properties)));
     }

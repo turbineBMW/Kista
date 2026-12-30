@@ -20,11 +20,13 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::actions::*;
+use crate::chooser::Chooser;
 use crate::devices::{DeviceKind, DevicesEvent};
 use crate::jobs::JobEvent;
 use crate::pane::{DraggedFiles, Pane, PaneEvent};
 use crate::pathbar::{PathBar, PathBarEvent};
 use crate::places::{Bookmark as SavedBookmark, Location, UserDir};
+use crate::portal::Request;
 use crate::settings::{Settings, ViewMode};
 use crate::util::home_dir;
 
@@ -37,10 +39,27 @@ pub fn open(targets: Vec<(Location, Option<PathBuf>)>, cx: &mut App) {
 
 /// `open`, returning the new window.
 pub fn open_window(targets: Vec<(Location, Option<PathBuf>)>, cx: &mut App) -> Option<AnyWindowHandle> {
+    create(targets, None, cx)
+}
+
+/// Open a file dialog for another app. If it can't open, the request is dropped, which cancels it.
+pub fn open_chooser(request: Request, cx: &mut App) {
+    create(vec![crate::chooser::start(&request.ask)], Some(request), cx);
+}
+
+fn create(
+    targets: Vec<(Location, Option<PathBuf>)>,
+    request: Option<Request>,
+    cx: &mut App,
+) -> Option<AnyWindowHandle> {
+    let dialog = request.is_some();
+    let room = if dialog { size(px(900.), px(620.)) } else { size(px(1180.), px(760.)) };
     let transparent = cx.global::<Settings>().draws_transparent(crate::power_profile::power_saver(cx));
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1180.), px(760.)), cx))),
-        app_id: Some("dev.turbinebmw.Kista".into()),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, room, cx))),
+        // A class of their own lets a window rule float the dialogs.
+        app_id: Some(if dialog { "dev.turbinebmw.Kista.Dialog" } else { "dev.turbinebmw.Kista" }.into()),
+        kind: if dialog { WindowKind::Dialog } else { WindowKind::Normal },
         titlebar: None,
         window_decorations: Some(WindowDecorations::Client),
         window_min_size: Some(size(px(520.), px(360.))),
@@ -53,7 +72,7 @@ pub fn open_window(targets: Vec<(Location, Option<PathBuf>)>, cx: &mut App) -> O
         ..Default::default()
     };
     let Ok((window, _)) =
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Browser::new(targets, window, cx)))
+        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Browser::new(targets, request, window, cx)))
     else {
         eprintln!("kista: couldn't open a window");
         return None;
@@ -178,11 +197,18 @@ pub struct Browser {
     user_dirs: Vec<UserDir>,
     trash_full: bool,
     window_transparent: bool,
+    /// Set when this window is another app's file dialog.
+    pub chooser: Option<Chooser>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Browser {
-    pub fn new(targets: Vec<(Location, Option<PathBuf>)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        targets: Vec<(Location, Option<PathBuf>)>,
+        request: Option<Request>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let pathbar = cx.new(|cx| PathBar::new(window, cx));
         let jobs = crate::jobs::entity(cx);
         let devices = crate::devices::entity(cx);
@@ -211,6 +237,7 @@ impl Browser {
             }),
         ];
         let window_transparent = cx.global::<Settings>().draws_transparent(crate::power_profile::power_saver(cx));
+        let chooser = request.map(|r| Chooser::new(r, window, cx));
         let mut this = Self {
             tabs: Vec::new(),
             active: 0,
@@ -222,6 +249,7 @@ impl Browser {
             user_dirs: Vec::new(),
             trash_full: false,
             window_transparent,
+            chooser,
             _subscriptions: subscriptions,
         };
         this.refresh_places(cx);
@@ -231,6 +259,7 @@ impl Browser {
         }
         this.active = 0;
         this.activated(window, cx);
+        this.focus_name(window, cx);
         this
     }
 
@@ -241,7 +270,7 @@ impl Browser {
         cx.notify();
     }
 
-    fn pane(&self) -> Entity<Pane> {
+    pub fn pane(&self) -> Entity<Pane> {
         self.tabs[self.active].pane.clone()
     }
 
@@ -266,8 +295,17 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let picker = self.chooser.as_ref().map(Chooser::picker);
+        if picker.is_some() && !self.tabs.is_empty() {
+            // A dialog has one tab.
+            self.go(location, window, cx);
+            return;
+        }
         let pane = cx.new(|cx| {
             let mut pane = Pane::new(location, window, cx);
+            if let Some(picker) = picker {
+                pane.set_picker(picker, cx);
+            }
             if let Some(select) = select {
                 pane.select_when_loaded(vec![select]);
             }
@@ -303,9 +341,16 @@ impl Browser {
             }
             b.set_location(location, cx);
         });
-        window.set_window_title(&format!("{} — Kista", pane.read(cx).title()));
+        self.set_title(&pane.read(cx).title(), window);
         Pane::focus_view(&pane, window, cx);
         cx.notify();
+    }
+
+    fn set_title(&self, title: &str, window: &mut Window) {
+        match &self.chooser {
+            Some(chooser) => window.set_window_title(&chooser.ask.title),
+            None => window.set_window_title(&format!("{title} — Kista")),
+        }
     }
 
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -333,11 +378,13 @@ impl Browser {
                         (p.location.clone(), p.title())
                     };
                     self.pathbar.update(cx, |b, cx| b.set_location(location, cx));
-                    window.set_window_title(&format!("{title} — Kista"));
+                    self.set_title(&title, window);
+                    self.follow_selection(window, cx);
                 }
                 cx.notify();
             }
             PaneEvent::OpenInNewTab(dir) => self.add_tab(Location::Dir(dir.clone()), None, false, window, cx),
+            PaneEvent::OpenInNewWindow(_) if self.chooser.is_some() => {}
             PaneEvent::OpenInNewWindow(dir) => {
                 let dir = dir.clone();
                 cx.defer(move |cx| open(vec![(Location::Dir(dir), None)], cx));
@@ -346,6 +393,11 @@ impl Browser {
                 let seed = seed.clone();
                 self.pathbar.update(cx, |b, cx| b.edit(Some(&seed), window, cx));
             }
+            PaneEvent::Picked => {
+                self.follow_selection(window, cx);
+                self.accept(window, cx);
+            }
+            PaneEvent::Dismiss => window.remove_window(),
             PaneEvent::Notice(text) => window.push_notification(Notification::error(text.clone()), cx),
         }
     }
@@ -394,7 +446,7 @@ impl Browser {
 
     // ---------- actions ----------
 
-    fn go(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn go(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
         self.pane().update(cx, |p, cx| p.navigate(location, window, cx));
     }
 
@@ -529,15 +581,21 @@ impl Browser {
 
         let mut list = v_flex().id("places").flex_1().min_h_0().overflow_y_scroll().pb_3().gap_px();
 
-        list = list
-            .child(
+        let (dialog, saving) = (self.chooser.is_some(), self.chooser.as_ref().is_some_and(Chooser::saving));
+        // Recent and Starred aren't folders to save in.
+        let list_places = |list: Stateful<Div>, cx: &mut Context<Self>| {
+            list.child(
                 row("recent".into(), "clock", "Recent".into(), here == Location::Recent)
                     .on_click(cx.listener(|t, _, w, cx| t.go(Location::Recent, w, cx))),
             )
             .child(
                 row("starred".into(), "star", "Starred".into(), here == Location::Starred)
                     .on_click(cx.listener(|t, _, w, cx| t.go(Location::Starred, w, cx))),
-            );
+            )
+        };
+        if !saving {
+            list = list_places(list, cx);
+        }
         let home = home_dir();
         let home_row = row("home".into(), "house", "Home".into(), here == Location::Dir(home.clone()))
             .on_click(cx.listener(|t, _, w, cx| t.go(Location::Dir(home_dir()), w, cx)));
@@ -547,7 +605,7 @@ impl Browser {
             let el = row(("xdg", ix).into(), d.lucide, d.label.clone(), here == Location::Dir(path.clone()))
                 .on_click(cx.listener(move |t, _, w, cx| t.go(Location::Dir(path.clone()), w, cx)));
             let el = droppable(el, d.path.clone(), cx);
-            list = list.child(sidebar_menu(el, d.path, None, cx));
+            list = list.child(if dialog { el.into_any_element() } else { sidebar_menu(el, d.path, None, cx) });
         }
         let trash_icon = "trash";
         let trash_row = row("trash".into(), trash_icon, "Trash".into(), here == Location::Trash)
@@ -558,7 +616,9 @@ impl Browser {
             .context_menu(|menu, _, _| {
                 menu.item(PopupMenuItem::new("Empty Trash…").on_click(|_, w, cx| Pane::empty_trash(w, cx)))
             });
-        list = list.child(trash_row);
+        if !dialog {
+            list = list.child(trash_row);
+        }
 
         // GTK seeds the bookmarks with the user folders, which are listed above already.
         let bookmarks: Vec<SavedBookmark> = self
@@ -580,7 +640,11 @@ impl Browser {
                         let p2 = path.clone();
                         el = el.on_click(cx.listener(move |t, _, w, cx| t.go(Location::Dir(p2.clone()), w, cx)));
                         let el = droppable(el, path.clone(), cx);
-                        list = list.child(sidebar_menu(el, path, Some((b.uri.clone(), b.label.clone())), cx));
+                        list = list.child(if dialog {
+                            el.into_any_element()
+                        } else {
+                            sidebar_menu(el, path, Some((b.uri.clone(), b.label.clone())), cx)
+                        });
                     }
                     None => {
                         let uri = b.uri.clone();
@@ -648,6 +712,7 @@ impl Browser {
                 .on_click(cx.listener(|t, _, w, cx| t.go(Location::Other, w, cx))),
         );
 
+        let title = self.chooser.as_ref().map_or_else(|| "Kista".to_string(), |c| c.ask.title.clone());
         v_flex()
             .w(px(width))
             .flex_none()
@@ -662,10 +727,18 @@ impl Browser {
                     .pl_4()
                     .pr_2()
                     .child(
-                        drag_area()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Kista")),
+                        drag_area().child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(title),
+                        ),
                     )
-                    .child(main_menu("sidebar-menu", Anchor::TopLeft, true)),
+                    .when(!dialog, |el| el.child(main_menu("sidebar-menu", Anchor::TopLeft, true))),
             )
             .child(list)
     }
@@ -819,7 +892,9 @@ impl Browser {
                         });
                     }),
             )
-            .when(!self.show_sidebar, |el| el.child(main_menu("menu", Anchor::TopRight, false)))
+            .when(!self.show_sidebar && self.chooser.is_none(), |el| {
+                el.child(main_menu("menu", Anchor::TopRight, false))
+            })
     }
 
     fn tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1071,11 +1146,18 @@ impl Render for Browser {
                 }
             }))
             .on_action(cx.listener(|t, _: &NewWindow, _, cx| {
+                if t.chooser.is_some() {
+                    return;
+                }
                 let location = t.pane().read(cx).location.clone();
                 cx.defer(move |cx| open(vec![(location, None)], cx));
             }))
             .on_action(|_: &CloseWindow, w, _| w.remove_window())
-            .on_action(|_: &Quit, _, cx| cx.quit())
+            .on_action(cx.listener(|t, _: &Quit, w, cx| match t.chooser {
+                // Other apps' dialogs may be open too.
+                Some(_) => w.remove_window(),
+                None => cx.quit(),
+            }))
             .on_action(
                 cx.listener(|t, _: &NewFolder, w, cx| t.pane().update(cx, |p, cx| p.new_item(true, None, w, cx))),
             )
@@ -1120,7 +1202,8 @@ impl Render for Browser {
                     .bg(bg)
                     .child(self.header(window, cx))
                     .when(show_tabs, |el| el.child(self.tab_bar(cx)))
-                    .child(div().flex_1().min_h_0().child(pane)),
+                    .child(div().flex_1().min_h_0().child(pane))
+                    .children(self.chooser_bar(cx)),
             )
     }
 }

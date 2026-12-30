@@ -35,6 +35,7 @@ fm1="$SHARE/dbus-1/services/org.freedesktop.FileManager1.service"
 if [ -f "$fm1" ] && grep -q "^Exec=$BIN " "$fm1"; then
   rm -f "$fm1"
 fi
+"$(dirname "$0")/data/dialogs.sh" off
 rm -f "$BIN"
 rm -f "$SHARE/applications/$APP_ID.desktop"
 for n in 16 32 48 64 128 256 512; do
