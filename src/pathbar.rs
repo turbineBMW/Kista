@@ -287,6 +287,7 @@ impl PathBar {
                     Location::Recent => "clock",
                     Location::Starred => "star",
                     Location::Trash => "trash",
+                    Location::Server(_) => "server",
                     _ => "hard-drive",
                 };
                 crumbs.push((other.title(), None, Some(icon)));

@@ -1033,6 +1033,8 @@ pub fn ask(ask: crate::devices::Ask, window: &mut Window, cx: &mut App) {
             can_save,
             reply,
         } => {
+            // GVfs starts its message with the dialog's title.
+            let message = message.strip_prefix("Authentication Required\n").unwrap_or(&message).to_string();
             let user = cx.new(|cx| {
                 InputState::new(window, cx).placeholder("User name").default_value(username.unwrap_or_default())
             });
@@ -1064,12 +1066,17 @@ pub fn ask(ask: crate::devices::Ask, window: &mut Window, cx: &mut App) {
                     }
                 };
                 let send = Rc::new(send);
-                let (s1, s2) = (send.clone(), send.clone());
+                let (s1, s2, s3) = (send.clone(), send.clone(), send.clone());
                 let (reply_close, answered_close) = (reply.clone(), answered.clone());
                 let remember2 = remember.clone();
                 dialog
                     .w(px(440.))
                     .title("Authentication Required")
+                    // Enter in a field connects.
+                    .on_ok(move |_, w, cx| {
+                        s3(false, w, cx);
+                        false
+                    })
                     .on_close(move |_, _, _| {
                         if !answered_close.get() {
                             let _ = reply_close.try_send(None);

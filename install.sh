@@ -63,6 +63,13 @@ if $dialogs; then
   ./data/dialogs.sh on
 fi
 echo "installed: ~/.local/bin/kista"
+# Other Locations lists the computers GVfs finds; the parts that look are optional.
+for t in gvfs-dnssd:'Macs, Linux computers and NAS boxes' gvfs-wsdd:'Windows PCs'; do
+  pkg=${t%%:*}
+  if command -v pacman >/dev/null && ! pacman -Q "$pkg" >/dev/null 2>&1; then
+    echo "note: install $pkg to find ${t#*:} on the network."
+  fi
+done
 # Thumbnails beyond pictures come from the system's thumbnailers, which are optional.
 for t in ffmpegthumbnailer:videos poppler-glib:PDFs; do
   pkg=${t%%:*}

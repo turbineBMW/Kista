@@ -17,6 +17,7 @@ mod foreign;
 mod icons;
 mod jobs;
 mod listing;
+mod network;
 mod omarchy;
 mod ops;
 mod pane;

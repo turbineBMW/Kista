@@ -31,7 +31,8 @@ rustfmt often joins builder chains onto one line. Don't hand-format them; let
 - `src/portal.rs` — the xdg-desktop-portal FileChooser backend, `kista --portal`, a process of its
   own. `src/chooser.rs` — its dialog, a `Browser` window with a bar. `src/foreign.rs` — the dialog's
   parent window. `data/dialogs.sh` registers it.
-- `src/devices.rs` — GIO on its own thread (volumes, mounts, passwords).
+- `src/devices.rs` — GIO on its own thread (volumes, mounts, passwords, network listings).
+  `src/network.rs` — what those listings mean (servers, shares, missing GVfs backends).
 
 The UI font is never monospace. Test the window on a hidden workspace, from the repo root, with
 `hyprctl dispatch "hl.dsp.exec_cmd('$PWD/target/debug/kista', { workspace = '9 silent', float = true, size = '1180 760' })"`
