@@ -186,12 +186,8 @@ fn write_bookmarks(list: &[Bookmark]) -> std::io::Result<()> {
     let text: String = list
         .iter()
         .map(|b| {
-            let default = b.path.as_ref().map(|p| dir_title(p));
-            if default.as_deref() == Some(b.label.as_str()) {
-                format!("{}\n", b.uri)
-            } else {
-                format!("{} {}\n", b.uri, b.label)
-            }
+            let default = b.path.as_ref().map_or_else(|| b.uri.clone(), |p| dir_title(p));
+            if default == b.label { format!("{}\n", b.uri) } else { format!("{} {}\n", b.uri, b.label) }
         })
         .collect();
     fs::write(file, text)
@@ -219,6 +215,25 @@ pub fn rename_bookmark(uri: &str, label: &str) -> std::io::Result<()> {
         b.label = label.trim().to_string();
     }
     write_bookmarks(&list)
+}
+
+/// Move a bookmark next to another one: after it, or before it.
+pub fn move_bookmark(uri: &str, target: &str, after: bool) -> std::io::Result<()> {
+    let mut list = bookmarks();
+    if reorder(&mut list, uri, target, after) { write_bookmarks(&list) } else { Ok(()) }
+}
+
+/// Whether the order changed.
+fn reorder(list: &mut Vec<Bookmark>, uri: &str, target: &str, after: bool) -> bool {
+    let at = |list: &[Bookmark], uri: &str| list.iter().position(|b| b.uri == uri);
+    let (Some(from), Some(_)) = (at(list, uri), at(list, target)) else { return false };
+    if uri == target {
+        return false;
+    }
+    let moved = list.remove(from);
+    let to = at(list, target).map_or(from, |ix| ix + usize::from(after));
+    list.insert(to, moved);
+    to != from
 }
 
 pub fn is_bookmarked(path: &Path) -> bool {
@@ -360,5 +375,23 @@ mod tests {
         assert_eq!(list[1].label, "tmp");
         assert_eq!(list[2].path, None);
         assert_eq!(list[2].label, "Server");
+    }
+
+    #[test]
+    fn bookmarks_move_beside_each_other() {
+        let moved = |uri: &str, target: &str, after: bool| {
+            let mut list = parse_bookmarks("a\nb\nc\nd\n");
+            let changed = reorder(&mut list, uri, target, after);
+            (list.into_iter().map(|b| b.uri).collect::<String>(), changed)
+        };
+        assert_eq!(moved("a", "c", true), ("bcad".into(), true));
+        assert_eq!(moved("a", "d", true), ("bcda".into(), true));
+        assert_eq!(moved("d", "a", false), ("dabc".into(), true));
+        assert_eq!(moved("c", "b", false), ("acbd".into(), true));
+        assert_eq!(moved("b", "b", true), ("abcd".into(), false));
+        assert_eq!(moved("a", "b", false), ("abcd".into(), false));
+        // Removed meanwhile, by another app.
+        assert_eq!(moved("x", "a", false), ("abcd".into(), false));
+        assert_eq!(moved("a", "x", true), ("abcd".into(), false));
     }
 }

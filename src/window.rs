@@ -5,6 +5,7 @@
 //! The sidebar is drawn see-through over the blurred desktop, like the Nautilus fork it
 //! replaces, and turns opaque while the system is in power-saver.
 
+use std::cmp::Ordering;
 use std::path::PathBuf;
 
 use gpui_kit::base::{h_flex, v_flex};
@@ -524,6 +525,7 @@ impl Browser {
 
     fn sidebar(&mut self, alpha: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let line = theme.primary;
         let (fg, muted, hover, active_bg, drop, border) = (
             theme.sidebar_foreground,
             theme.muted_foreground,
@@ -566,6 +568,26 @@ impl Browser {
                 }))
                 .on_drop(cx.listener(move |this, drag: &ExternalPaths, w, cx| {
                     this.drop_on(drag.paths().to_vec(), d2.clone(), w, cx)
+                }))
+        };
+        // A bookmark lands on the far side of the one it's dropped on, where the line shows: below it
+        // on the way down, above it on the way up.
+        let reorderable = |el: Stateful<Div>, bookmark: DraggedBookmark, cx: &mut Context<Self>| {
+            let (ix, target) = (bookmark.ix, bookmark.uri.clone());
+            el.on_drag(bookmark, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .drag_over::<DraggedBookmark>(move |s, drag, _, _| {
+                    let s = s.border_color(line).rounded_none();
+                    match drag.ix.cmp(&ix) {
+                        Ordering::Less => s.border_b_2(),
+                        Ordering::Equal => s,
+                        Ordering::Greater => s.border_t_2(),
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &DraggedBookmark, window, cx| {
+                    if let Err(e) = crate::places::move_bookmark(&drag.uri, &target, drag.ix < ix) {
+                        window.push_notification(Notification::error(format!("Couldn't move the bookmark: {e}")), cx);
+                    }
+                    this.refresh_places(cx);
                 }))
         };
         let section = |label: &str| {
@@ -635,6 +657,9 @@ impl Browser {
                 let active = b.path.as_ref().is_some_and(|p| here == Location::Dir(p.clone()));
                 let icon = if b.path.is_some() { "folder" } else { "globe" };
                 let mut el = row(("bm", ix).into(), icon, b.label.clone(), active);
+                if !dialog {
+                    el = reorderable(el, DraggedBookmark { ix, icon, uri: b.uri.clone(), label: b.label.clone() }, cx);
+                }
                 match b.path.clone() {
                     Some(path) => {
                         let p2 = path.clone();
@@ -1016,6 +1041,37 @@ fn main_menu(id: &'static str, anchor: Anchor, sidebar_shown: bool) -> impl Into
                 .item(PopupMenuItem::new("Preferences").action(Box::new(Preferences)))
                 .item(PopupMenuItem::new("Keyboard Shortcuts").action(Box::new(Shortcuts)))
         })
+}
+
+/// A bookmark being dragged to another place in the sidebar.
+#[derive(Clone)]
+struct DraggedBookmark {
+    /// Its place among the bookmarks shown.
+    ix: usize,
+    icon: &'static str,
+    uri: String,
+    label: String,
+}
+
+impl Render for DraggedBookmark {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .gap_3()
+            .px_2()
+            .h(px(34.))
+            .rounded_md()
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_md()
+            .text_sm()
+            .text_color(theme.foreground)
+            .child(
+                Icon::empty().path(format!("icons/{}.svg", self.icon)).size(px(17.)).text_color(theme.muted_foreground),
+            )
+            .child(self.label.clone())
+    }
 }
 
 fn sidebar_menu(
