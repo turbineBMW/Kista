@@ -26,7 +26,7 @@ Kista's, through xdg-desktop-portal; restart the portal or log in again to use t
 - **Typed locations:** Ctrl+L, `/` or `~` opens the location bar. Type a folder; → fills in
   the picked one, `/` goes into it, Enter goes there. A file opens its folder with it selected,
   and `smb://` or `sftp://` addresses connect.
-- **Places:** Recent, Starred, Home and the XDG folders, Trash, GTK bookmarks (Ctrl+D; rename
+- **Places:** Recent, Starred, Home and the XDG folders, Trash, GTK bookmarks (Ctrl+D; drag to reorder, rename
   and remove on right-click), drives and phones with eject, Other Locations with the computers
   on your network and their shares, Connect to Server and recent servers. Finding computers needs
   `gvfs-dnssd` (Macs, Linux, NAS boxes) and `gvfs-wsdd` (Windows). Everything in the sidebar is a drop target.
