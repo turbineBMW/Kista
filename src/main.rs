@@ -31,6 +31,7 @@ mod search;
 mod service;
 mod settings;
 mod share;
+mod tags;
 mod thumbs;
 mod trash;
 mod util;
@@ -60,6 +61,9 @@ pub fn resolve(args: &[String], select_all: bool) -> Vec<(Location, Option<PathB
                     "recent:///" => return Some((Location::Recent, None)),
                     "starred:///" => return Some((Location::Starred, None)),
                     "other-locations:///" => return Some((Location::Other, None)),
+                    uri if tags::Tag::from_uri(uri).is_some() => {
+                        return tags::Tag::from_uri(uri).map(|t| (Location::Tag(t), None));
+                    }
                     _ => util::path_from_uri(arg)?,
                 }
             } else {

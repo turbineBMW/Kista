@@ -31,6 +31,7 @@ rustfmt often joins builder chains onto one line. Don't hand-format them; let
 - `src/portal.rs` — the xdg-desktop-portal FileChooser backend, `kista --portal`, a process of its
   own. `src/chooser.rs` — its dialog, a `Browser` window with a bar. `src/foreign.rs` — the dialog's
   parent window. `data/dialogs.sh` registers it.
+- `src/tags.rs` — colour tags: their list, and what file operations do to it.
 - `src/devices.rs` — GIO on its own thread (volumes, mounts, passwords, network listings).
   `src/network.rs` — what those listings mean (servers, shares, missing GVfs backends).
 

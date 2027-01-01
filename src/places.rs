@@ -17,6 +17,8 @@ pub enum Location {
     Dir(PathBuf),
     Recent,
     Starred,
+    /// Everything with a colour tag.
+    Tag(crate::tags::Tag),
     Trash,
     /// Drives, mounts, the network and Connect to Server.
     Other,
@@ -30,6 +32,7 @@ impl Location {
             Location::Dir(path) => dir_title(path),
             Location::Recent => "Recent".into(),
             Location::Starred => "Starred".into(),
+            Location::Tag(tag) => tag.name().into(),
             Location::Trash => "Trash".into(),
             Location::Other => "Other Locations".into(),
             Location::Server(uri) => crate::network::server_name(uri),
@@ -333,8 +336,9 @@ pub fn set_starred(paths: &[PathBuf], star: bool) -> std::io::Result<()> {
     fs::write(file, text)
 }
 
-/// Keep stars on files that were renamed or moved.
+/// Keep stars and tags on files that were renamed or moved.
 pub fn follow_moves(moves: &[(PathBuf, PathBuf)]) {
+    crate::tags::follow_moves(moves);
     let mut list = starred();
     let mut changed = false;
     for item in list.iter_mut() {

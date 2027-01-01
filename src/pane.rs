@@ -165,7 +165,7 @@ impl Pane {
                 if let crate::jobs::JobEvent::Finished { created, touched, .. } = event {
                     let here = this.location.path().map(Path::to_path_buf);
                     let mine = here.as_ref().is_some_and(|h| touched.iter().any(|t| t == h));
-                    if mine || matches!(this.location, Location::Trash | Location::Starred) {
+                    if mine || matches!(this.location, Location::Trash | Location::Starred | Location::Tag(_)) {
                         this.select_after_load =
                             created.iter().filter(|c| c.parent() == here.as_deref()).cloned().collect();
                         this.reload(cx);
@@ -181,6 +181,12 @@ impl Pane {
                 }
             }),
             cx.observe_global::<Settings>(|this, cx| this.refilter(cx)),
+            cx.observe_global::<crate::tags::Tags>(|this, cx| {
+                if matches!(this.location, Location::Tag(_)) {
+                    this.reload(cx);
+                }
+                cx.notify();
+            }),
         ];
         let settings = cx.global::<Settings>().clone();
         let mut pane = Self {
@@ -347,6 +353,11 @@ impl Pane {
         self.watch(cx);
         self.browse(cx);
         self.starred = Rc::new(crate::places::starred().into_iter().collect());
+        crate::tags::refresh(cx);
+        let tagged = match &self.location {
+            Location::Tag(tag) => crate::tags::current(cx).tagged(*tag),
+            _ => Vec::new(),
+        };
         self._load = Some(cx.spawn(async move |this, cx| {
             let task_location = location.clone();
             let result = cx
@@ -364,15 +375,8 @@ impl Pane {
                                 Some(e)
                             })
                             .collect()),
-                        Location::Starred => Ok(crate::places::starred()
-                            .into_iter()
-                            .filter_map(|path| {
-                                let mut e = listing::entry(&path)?;
-                                e.location = path.parent().map(|p| crate::util::display_path(p).into());
-                                e.hidden = false;
-                                Some(e)
-                            })
-                            .collect()),
+                        Location::Starred => Ok(gathered(crate::places::starred())),
+                        Location::Tag(_) => Ok(gathered(tagged)),
                         Location::Trash => Ok(crate::trash::list()),
                         Location::Other | Location::Server(_) => Ok(Vec::new()),
                     };
@@ -548,6 +552,8 @@ impl Pane {
             Location::Trash => crate::trash::trash_dirs().into_iter().flat_map(|d| [d.join("files")]).collect(),
             Location::Recent => vec![crate::util::xdg_data_home()],
             Location::Starred => vec![crate::util::data_dir()],
+            // The tags are watched for, through their global.
+            Location::Tag(_) => Vec::new(),
             Location::Other | Location::Server(_) => Vec::new(),
         };
         if targets.is_empty() || cfg!(test) {
@@ -1076,6 +1082,25 @@ impl Pane {
             self.reload(cx);
         }
         cx.notify();
+    }
+
+    /// Put a tag on the selection, or take it off when everything has it.
+    pub fn toggle_tag(&mut self, tag: crate::tags::Tag, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() || self.location == Location::Trash {
+            return;
+        }
+        let tags = crate::tags::current(cx);
+        let on = !paths.iter().all(|p| tags.of(p).has(tag));
+        if let Err(e) = crate::tags::set(&paths, tag, on, cx) {
+            cx.emit(PaneEvent::Notice(format!("Couldn't save the tags: {e}")));
+        }
+    }
+
+    fn clear_tags(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = crate::tags::clear(&self.selected_paths(), cx) {
+            cx.emit(PaneEvent::Notice(format!("Couldn't save the tags: {e}")));
+        }
     }
 
     pub fn copy_path(&mut self, cx: &mut Context<Self>) {
@@ -1699,6 +1724,7 @@ struct RowCtx {
     selected: Rc<HashSet<PathBuf>>,
     cut: Rc<HashSet<PathBuf>>,
     starred: Rc<HashSet<PathBuf>>,
+    tags: crate::tags::Tags,
     cursor: Option<usize>,
     focused: bool,
     colors: IconColors,
@@ -1735,7 +1761,7 @@ impl ListColumns {
         const GAP: f32 = 12.;
         const LOCATION: (f32, f32) = (80., 220.);
         // The padding, icon, shortest Name, Size and star.
-        let mut spare = width - 40. - icon - (GAP + 80.) - (GAP + 92.) - (GAP + 22.);
+        let mut spare = width - 46. - icon - (GAP + 80.) - (GAP + 92.) - (GAP + 22.);
         let mut take = |wanted: bool, column: f32| {
             let fits = wanted && spare >= GAP + column;
             if fits {
@@ -1830,6 +1856,36 @@ impl RowCtx {
                 )
             })
             .into_any_element()
+    }
+
+    /// A tile's dots, side by side, if its file has tags.
+    fn tag_dots(&self, e: &Entry, size: f32) -> Option<Div> {
+        let tags = self.tags.of(&e.path);
+        (!tags.is_empty())
+            .then(|| h_flex().flex_none().gap(px(2.)).children(tags.iter().map(|t| tag_dot(t, size, &self.colors))))
+    }
+
+    /// A list row's dots, stacked in the margin left of its icon: names stay in line, and the dots
+    /// stay near them however wide the window is. Many dots overlap.
+    fn tag_margin(&self, e: &Entry, row_height: f32) -> Option<Div> {
+        let tags = self.tags.of(&e.path);
+        let count = tags.iter().count();
+        let size = match count {
+            0 => return None,
+            1 | 2 => 10.,
+            _ => 8.,
+        };
+        let between = (count - 1) as f32;
+        let step = ((row_height - 6. - size) / between.max(1.)).min(size + 2.);
+        // Inside the row's one-pixel border.
+        let top = (row_height - 2. - size - step * between) / 2.;
+        Some(
+            div().absolute().top_0().left(px(9. - size / 2.)).children(
+                tags.iter()
+                    .enumerate()
+                    .map(|(ix, t)| tag_dot(t, size, &self.colors).absolute().top(px(top + step * ix as f32))),
+            ),
+        )
     }
 
     fn drag_value(&self, e: &Entry, icon: &Arc<Image>) -> DraggedFiles {
@@ -1929,7 +1985,9 @@ impl RowCtx {
             .id(("row", pos))
             .w_full()
             .h(px(row_height))
-            .px_3()
+            .relative()
+            .pl(px(18.))
+            .pr_3()
             .gap_3()
             .rounded_md()
             .text_sm()
@@ -1939,6 +1997,7 @@ impl RowCtx {
             .when(!selected, |el| el.hover(|s| s.bg(self.hover)))
             .when(is_cursor, |el| el.border_1().border_color(self.active_border))
             .when(!is_cursor, |el| el.border_1().border_color(transparent_black()))
+            .children(self.tag_margin(e, row_height))
             .child(picture)
             .child(
                 v_flex()
@@ -2036,7 +2095,19 @@ impl RowCtx {
             .when(!selected, |el| el.hover(|s| s.bg(self.hover)))
             .when(is_cursor, |el| el.border_1().border_color(self.active_border))
             .when(!is_cursor, |el| el.border_1().border_color(transparent_black()))
-            .child(div().size(px(icon)).flex().items_center().justify_center().child(picture))
+            .child(div().relative().size(px(icon)).flex().items_center().justify_center().child(picture).children(
+                self.tag_dots(e, 9.).map(|dots| {
+                    // On a pill, so the dots show on any picture.
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .p(px(3.))
+                        .rounded_full()
+                        .bg(rgb_hsla(&self.colors.background).opacity(0.8))
+                        .child(dots)
+                }),
+            ))
             .child(
                 div()
                     .max_w_full()
@@ -2053,6 +2124,22 @@ impl RowCtx {
             );
         self.wire(tile, pos, e).into_any_element()
     }
+}
+
+/// What a list of files from all over shows: each with the folder it's in.
+fn gathered(paths: Vec<PathBuf>) -> Vec<Entry> {
+    let entry = |path: PathBuf| {
+        let mut e = listing::entry(&path)?;
+        e.location = path.parent().map(|p| crate::util::display_path(p).into());
+        e.hidden = false;
+        Some(e)
+    };
+    paths.into_iter().filter_map(entry).collect()
+}
+
+/// A tag's dot, in the theme's colour for it.
+pub fn tag_dot(tag: crate::tags::Tag, size: f32, colors: &IconColors) -> Div {
+    div().size(px(size)).flex_none().rounded_full().bg(rgb_hsla(tag.color(colors)))
 }
 
 fn rgb_hsla(hex: &str) -> Hsla {
@@ -2112,6 +2199,13 @@ impl Render for Pane {
             .on_action(cx.listener(|this, _: &Compress, w, cx| this.compress(w, cx)))
             .on_action(cx.listener(|this, _: &Extract, _, cx| this.extract(None, cx)))
             .on_action(cx.listener(|this, _: &ToggleStar, _, cx| this.toggle_star(cx)))
+            .on_action(cx.listener(|this, _: &Tag1, _, cx| this.toggle_tag(crate::tags::Tag::ALL[0], cx)))
+            .on_action(cx.listener(|this, _: &Tag2, _, cx| this.toggle_tag(crate::tags::Tag::ALL[1], cx)))
+            .on_action(cx.listener(|this, _: &Tag3, _, cx| this.toggle_tag(crate::tags::Tag::ALL[2], cx)))
+            .on_action(cx.listener(|this, _: &Tag4, _, cx| this.toggle_tag(crate::tags::Tag::ALL[3], cx)))
+            .on_action(cx.listener(|this, _: &Tag5, _, cx| this.toggle_tag(crate::tags::Tag::ALL[4], cx)))
+            .on_action(cx.listener(|this, _: &Tag6, _, cx| this.toggle_tag(crate::tags::Tag::ALL[5], cx)))
+            .on_action(cx.listener(|this, _: &Tag7, _, cx| this.toggle_tag(crate::tags::Tag::ALL[6], cx)))
             .on_action(cx.listener(|this, _: &OpenWith, w, cx| {
                 let entries = this.selection();
                 if !entries.is_empty() {
@@ -2189,8 +2283,8 @@ impl Render for Pane {
         }
 
         let trash = self.location == Location::Trash;
-        let location_column =
-            self.search.is_some() || matches!(self.location, Location::Recent | Location::Starred | Location::Trash);
+        let location_column = self.search.is_some()
+            || matches!(self.location, Location::Recent | Location::Starred | Location::Tag(_) | Location::Trash);
         let grid = settings.view == ViewMode::Grid;
         let icon = if grid { settings.grid_icon } else { settings.list_icon };
         let row_height = (icon + 12.).max(32.);
@@ -2206,6 +2300,7 @@ impl Render for Pane {
             selected: Rc::new(self.selected.clone()),
             cut: Rc::new(cx.try_global::<CutPaths>().map(|c| c.0.clone()).unwrap_or_default()),
             starred: self.starred.clone(),
+            tags: crate::tags::current(cx),
             cursor: self.cursor,
             focused,
             colors: colors.clone(),
@@ -2358,7 +2453,8 @@ impl Pane {
         h_flex()
             .flex_none()
             .h(px(30.))
-            .px_5()
+            .pl(px(26.))
+            .pr_5()
             .gap_3()
             .text_xs()
             .text_color(muted)
@@ -2465,6 +2561,11 @@ impl Pane {
                         IconKind::File(crate::icons::FileKind::Generic),
                         "No Starred Files".into(),
                         "Star files and folders from their menu to find them here.".into(),
+                    ),
+                    Location::Tag(tag) => (
+                        IconKind::File(crate::icons::FileKind::Generic),
+                        format!("Nothing Tagged {}", tag.name()),
+                        "Tag files and folders from their menu to find them here.".into(),
                     ),
                     Location::Recent => {
                         (IconKind::File(crate::icons::FileKind::Generic), "No Recent Files".into(), String::new())
@@ -2819,6 +2920,43 @@ impl<T> Pipe for T {}
 /// What a menu entry does to the pane.
 type OnPane = Rc<dyn Fn(&mut Pane, &mut Window, &mut Context<Pane>)>;
 
+/// The Tags submenu: a check on those the whole selection has.
+fn tags_menu(
+    menu: PopupMenu,
+    selection: &[Entry],
+    pane: WeakEntity<Pane>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let tags = crate::tags::current(cx);
+    let sets: Vec<crate::tags::TagSet> = selection.iter().map(|e| tags.of(&e.path)).collect();
+    menu.submenu("Tags", window, cx, move |mut m, _, _| {
+        for (ix, tag) in crate::tags::Tag::ALL.into_iter().enumerate() {
+            let pane = pane.clone();
+            let item = PopupMenuItem::element(move |_, cx| {
+                h_flex()
+                    .flex_1()
+                    .gap_2()
+                    .child(tag_dot(tag, 11., cx.global::<IconColors>()))
+                    .child(div().flex_1().child(tag.name()))
+                    .child(
+                        div().pl_6().text_xs().text_color(cx.theme().muted_foreground).child(format!("Alt+{}", ix + 1)),
+                    )
+            });
+            m = m.item(item.checked(sets.iter().all(|s| s.has(tag))).on_click(move |_, _, cx| {
+                let _ = pane.update(cx, |p, cx| p.toggle_tag(tag, cx));
+            }));
+        }
+        if sets.iter().any(|s| !s.is_empty()) {
+            let pane = pane.clone();
+            m = m.separator().item(PopupMenuItem::new("Remove All Tags").on_click(move |_, _, cx| {
+                let _ = pane.update(cx, |p, cx| p.clear_tags(cx));
+            }));
+        }
+        m
+    })
+}
+
 /// The right-click menu: for the selection, or for the folder when nothing is selected.
 fn file_menu(pane: WeakEntity<Pane>, menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
     let Some(this) = pane.upgrade() else { return menu };
@@ -2989,7 +3127,7 @@ fn file_menu(pane: WeakEntity<Pane>, menu: PopupMenu, window: &mut Window, cx: &
             }
         });
     }
-    if matches!(location, Location::Recent | Location::Starred) || self_is_search(&this, cx) {
+    if matches!(location, Location::Recent | Location::Starred | Location::Tag(_)) || self_is_search(&this, cx) {
         menu = menu.item(on(
             "Open Item Location",
             Rc::new(|p, w, cx| {
@@ -3034,8 +3172,8 @@ fn file_menu(pane: WeakEntity<Pane>, menu: PopupMenu, window: &mut Window, cx: &
             ))
         })
         .separator()
-        .item(act(if all_starred { "Unstar" } else { "Star" }, Box::new(ToggleStar)))
-        .item(act("Copy Path", Box::new(CopyPath)));
+        .item(act(if all_starred { "Unstar" } else { "Star" }, Box::new(ToggleStar)));
+    menu = tags_menu(menu, &selection, this.downgrade(), window, cx).item(act("Copy Path", Box::new(CopyPath)));
     if location == Location::Recent {
         menu = menu.item(on(
             "Remove From Recent",
