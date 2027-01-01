@@ -286,6 +286,7 @@ impl PathBar {
                 let icon = match other {
                     Location::Recent => "clock",
                     Location::Starred => "star",
+                    Location::Tag(_) => "tag",
                     Location::Trash => "trash",
                     Location::Server(_) => "server",
                     _ => "hard-drive",

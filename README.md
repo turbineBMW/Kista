@@ -30,6 +30,9 @@ Kista's, through xdg-desktop-portal; restart the portal or log in again to use t
   and remove on right-click), drives and phones with eject, Other Locations with the computers
   on your network and their shares, Connect to Server and recent servers. Finding computers needs
   `gvfs-dnssd` (Macs, Linux, NAS boxes) and `gvfs-wsdd` (Windows). Everything in the sidebar is a drop target.
+- **Colour tags:** seven, in the theme's colours, from the right-click menu or Alt+1 to Alt+7.
+  Tags in use are in the sidebar: click one for its files, or drop files on it. They follow files
+  Kista moves, renames, trashes and restores.
 - **Files:** copy, cut and paste work with Nautilus and other GNOME apps (the clipboard format
   is the same). Drag in and out, with Nautilus's modifier keys. Also:
   - Rename, including batch rename with find and replace or a `{name}` `{n}` `{ext}` pattern.

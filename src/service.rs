@@ -94,6 +94,7 @@ fn location_uri(location: &Location) -> String {
         Location::Dir(path) => crate::util::file_uri(path),
         Location::Recent => "recent:///".into(),
         Location::Starred => "starred:///".into(),
+        Location::Tag(tag) => tag.uri(),
         Location::Trash => "trash:///".into(),
         Location::Other => "other-locations:///".into(),
         Location::Server(uri) => uri.clone(),
@@ -106,6 +107,7 @@ fn location_from_uri(uri: &str) -> Option<Location> {
         "starred:///" => Location::Starred,
         "trash:///" => Location::Trash,
         "other-locations:///" => Location::Other,
+        _ if uri.starts_with("tag:") => Location::Tag(crate::tags::Tag::from_uri(uri)?),
         _ if crate::network::is_server(uri) => Location::Server(uri.into()),
         _ => Location::Dir(crate::util::path_from_uri(uri)?),
     })
@@ -182,6 +184,7 @@ mod tests {
             (Location::Trash, None),
             (Location::Recent, None),
             (Location::Starred, None),
+            (Location::Tag(crate::tags::Tag::Cyan), None),
             (Location::Other, None),
             (Location::Server("smb://nas.local:1445/".into()), None),
         ];

@@ -468,6 +468,7 @@ impl Runner {
             self.with(|s| s.done_items += 1);
         }
         let _ = crate::places::set_starred(&trashed, false);
+        crate::tags::trashed(&trashed);
         self.with(|s| s.undo = (!trashed.is_empty()).then_some(Undo::Trashed { originals: trashed }));
         match (paths, failed.as_slice()) {
             (_, []) => Ok(()),
@@ -493,12 +494,18 @@ impl Runner {
             // An item in the trash takes its .trashinfo with it.
             let trashed = crate::trash::list().into_iter().find(|e| e.path == *path);
             match trashed {
-                Some(entry) => crate::trash::delete(&entry)?,
+                Some(entry) => {
+                    crate::trash::delete(&entry)?;
+                    if let Some(info) = entry.trash {
+                        crate::tags::forget(&[info.original], true);
+                    }
+                }
                 None => remove_tree(path).map_err(|e| format!("Couldn't delete “{}”: {e}", file_name(path)))?,
             }
             self.with(|s| s.done_items += 1);
         }
         let _ = crate::places::set_starred(paths, false);
+        crate::tags::forget(paths, false);
         Ok(())
     }
 
@@ -515,6 +522,7 @@ impl Runner {
                         if let Some(p) = path.parent() {
                             self.with(|s| s.touched.push(p.into()));
                         }
+                        crate::tags::restored(original, &path);
                         restored.push(path)
                     }
                     Err(e) => failed.push(e),

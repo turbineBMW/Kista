@@ -24,11 +24,12 @@ use crate::actions::*;
 use crate::chooser::Chooser;
 use crate::devices::{DeviceKind, DevicesEvent};
 use crate::jobs::JobEvent;
-use crate::pane::{DraggedFiles, Pane, PaneEvent};
+use crate::pane::{DraggedFiles, Pane, PaneEvent, tag_dot};
 use crate::pathbar::{PathBar, PathBarEvent};
 use crate::places::{Bookmark as SavedBookmark, Location, UserDir};
 use crate::portal::Request;
 use crate::settings::{Settings, ViewMode};
+use crate::tags::Tag;
 use crate::util::home_dir;
 
 const HEADER_HEIGHT: f32 = 46.;
@@ -230,6 +231,7 @@ impl Browser {
             cx.observe_global::<crate::power_profile::PowerSaver>(|_, cx| cx.notify()),
             cx.observe_global::<crate::omarchy::ThemeSidebarOpacity>(|_, cx| cx.notify()),
             cx.observe_global::<crate::omarchy::IconColors>(|_, cx| cx.notify()),
+            cx.observe_global::<crate::tags::Tags>(|_, cx| cx.notify()),
             // Bookmarks and the user folders may change elsewhere; look again on coming back.
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -268,6 +270,7 @@ impl Browser {
         self.bookmarks = crate::places::bookmarks();
         self.user_dirs = crate::places::user_dirs();
         self.trash_full = !crate::trash::is_empty();
+        crate::tags::refresh(cx);
         cx.notify();
     }
 
@@ -435,6 +438,7 @@ impl Browser {
             }
             JobEvent::Finished { title, error, .. } => {
                 self.trash_full = !crate::trash::is_empty();
+                crate::tags::refresh(cx);
                 if let Some(error) = error
                     && self.speaks_for_app(window, cx)
                 {
@@ -490,6 +494,13 @@ impl Browser {
         }
     }
 
+    /// Files dropped on a tag in the sidebar get it.
+    fn tag_on(&mut self, paths: &[PathBuf], tag: Tag, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = crate::tags::set(paths, tag, true, cx) {
+            window.push_notification(Notification::error(format!("Couldn't save the tags: {e}")), cx);
+        }
+    }
+
     fn bookmark_here(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = self.pane().read(cx).dir() else { return };
         if crate::places::is_bookmarked(&dir) {
@@ -539,7 +550,7 @@ impl Browser {
         let devices = crate::devices::entity(cx).read(cx).list.clone();
 
         // One row: icon, label, optional trailing button; a drop target when `dest` is set.
-        let row = |id: ElementId, icon: &str, label: String, active: bool| {
+        let row_with = |id: ElementId, icon: AnyElement, label: String, active: bool| {
             h_flex()
                 .id(id)
                 .h(px(34.))
@@ -552,12 +563,13 @@ impl Browser {
                 .text_color(fg)
                 .when(active, |el| el.bg(active_bg.opacity(0.9)).font_weight(FontWeight::MEDIUM))
                 .when(!active, |el| el.hover(|s| s.bg(hover.opacity(0.6))))
-                .child(Icon::empty().path(format!("icons/{icon}.svg")).size(px(17.)).text_color(if active {
-                    fg
-                } else {
-                    muted
-                }))
+                .child(icon)
                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
+        };
+        let row = |id: ElementId, icon: &str, label: String, active: bool| {
+            let color = if active { fg } else { muted };
+            let icon = Icon::empty().path(format!("icons/{icon}.svg")).size(px(17.)).text_color(color);
+            row_with(id, icon.into_any_element(), label, active)
         };
         let droppable = |el: Stateful<Div>, dest: PathBuf, cx: &mut Context<Self>| {
             let (d1, d2) = (dest.clone(), dest);
@@ -692,6 +704,25 @@ impl Browser {
                         list = list.child(el);
                     }
                 }
+            }
+        }
+
+        // Like Recent and Starred, a tag isn't a folder to save in.
+        let tags = if saving { Vec::new() } else { crate::tags::current(cx).in_use() };
+        if !tags.is_empty() {
+            list = list.child(section("Tags"));
+            let colors = cx.global::<crate::omarchy::IconColors>().clone();
+            for tag in tags {
+                let active = here == Location::Tag(tag);
+                // As wide as the other rows' icons.
+                let dot = h_flex().w(px(17.)).flex_none().justify_center().child(tag_dot(tag, 11., &colors));
+                let el = row_with(("tag", tag as usize).into(), dot.into_any_element(), tag.name().into(), active)
+                    .on_click(cx.listener(move |t, _, w, cx| t.go(Location::Tag(tag), w, cx)))
+                    .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop.opacity(0.5)))
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop.opacity(0.5)))
+                    .on_drop(cx.listener(move |t, drag: &DraggedFiles, w, cx| t.tag_on(&drag.paths, tag, w, cx)))
+                    .on_drop(cx.listener(move |t, drag: &ExternalPaths, w, cx| t.tag_on(drag.paths(), tag, w, cx)));
+                list = list.child(el);
             }
         }
 
