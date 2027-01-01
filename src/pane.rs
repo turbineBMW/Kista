@@ -1761,7 +1761,7 @@ impl ListColumns {
         const GAP: f32 = 12.;
         const LOCATION: (f32, f32) = (80., 220.);
         // The padding, icon, shortest Name, Size and star.
-        let mut spare = width - 40. - icon - (GAP + 80.) - (GAP + 92.) - (GAP + 22.);
+        let mut spare = width - 46. - icon - (GAP + 80.) - (GAP + 92.) - (GAP + 22.);
         let mut take = |wanted: bool, column: f32| {
             let fits = wanted && spare >= GAP + column;
             if fits {
@@ -1858,11 +1858,34 @@ impl RowCtx {
             .into_any_element()
     }
 
-    /// The dots for a file's tags, if it has any.
+    /// A tile's dots, side by side, if its file has tags.
     fn tag_dots(&self, e: &Entry, size: f32) -> Option<Div> {
         let tags = self.tags.of(&e.path);
         (!tags.is_empty())
             .then(|| h_flex().flex_none().gap(px(2.)).children(tags.iter().map(|t| tag_dot(t, size, &self.colors))))
+    }
+
+    /// A list row's dots, stacked in the margin left of its icon: names stay in line, and the dots
+    /// stay near them however wide the window is. Many dots overlap.
+    fn tag_margin(&self, e: &Entry, row_height: f32) -> Option<Div> {
+        let tags = self.tags.of(&e.path);
+        let count = tags.iter().count();
+        let size = match count {
+            0 => return None,
+            1 | 2 => 10.,
+            _ => 8.,
+        };
+        let between = (count - 1) as f32;
+        let step = ((row_height - 6. - size) / between.max(1.)).min(size + 2.);
+        // Inside the row's one-pixel border.
+        let top = (row_height - 2. - size - step * between) / 2.;
+        Some(
+            div().absolute().top_0().left(px(9. - size / 2.)).children(
+                tags.iter()
+                    .enumerate()
+                    .map(|(ix, t)| tag_dot(t, size, &self.colors).absolute().top(px(top + step * ix as f32))),
+            ),
+        )
     }
 
     fn drag_value(&self, e: &Entry, icon: &Arc<Image>) -> DraggedFiles {
@@ -1962,7 +1985,9 @@ impl RowCtx {
             .id(("row", pos))
             .w_full()
             .h(px(row_height))
-            .px_3()
+            .relative()
+            .pl(px(18.))
+            .pr_3()
             .gap_3()
             .rounded_md()
             .text_sm()
@@ -1972,25 +1997,13 @@ impl RowCtx {
             .when(!selected, |el| el.hover(|s| s.bg(self.hover)))
             .when(is_cursor, |el| el.border_1().border_color(self.active_border))
             .when(!is_cursor, |el| el.border_1().border_color(transparent_black()))
+            .children(self.tag_margin(e, row_height))
             .child(picture)
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(e.name.clone()),
-                            )
-                            .children(self.tag_dots(e, 8.)),
-                    )
+                    .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(e.name.clone()))
                     .when(self.location_column && icon >= 32., |el| {
                         el.child(
                             div()
@@ -2440,7 +2453,8 @@ impl Pane {
         h_flex()
             .flex_none()
             .h(px(30.))
-            .px_5()
+            .pl(px(26.))
+            .pr_5()
             .gap_3()
             .text_xs()
             .text_color(muted)
